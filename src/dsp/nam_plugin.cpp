@@ -18,7 +18,9 @@
  *   pffft        - FFTPACK  - Julien Pommier
  *
  * Audio: 44100 Hz, 128 frames/block, stereo interleaved int16 in-place.
- * NAM models are mono - we sum L+R to mono, process, write back to both.
+ * NAM models are mono - we sum L+R to mono and process. With one cabinet the
+ * result goes to both channels; with a second cabinet (Cab B) the two cabs
+ * run side by side and Blend / Width mix them to left and right.
  */
 
 #include <cstdio>
@@ -68,6 +70,14 @@ extern "C" {
  * free them. Between two of its sweeps the audio thread can retire at most
  * two of each, so two slots mean a swap never has to wait for one. */
 #define RETIRE_SLOTS 2
+
+/* Two cabinets: A (the original one) and B. */
+#define NUM_CABS 2
+
+/* Align: an IR starts where it first reaches this fraction of its peak
+ * (-26 dB), less ALIGN_PREROLL samples. */
+#define ALIGN_THRESHOLD 0.05f
+#define ALIGN_PREROLL 2
 
 /* Smart bypass: after this many consecutive silent input blocks (~1 s, longer
  * than any model's receptive field and the longest cab IR) skip the model and
@@ -216,8 +226,9 @@ typedef struct {
     pthread_mutex_t req_lock;
     char req_path[MAX_PATH_LEN];
     bool req_pending;
-    char req_cab_path[MAX_PATH_LEN];
-    bool req_cab_pending;
+    char req_cab_path[NUM_CABS][MAX_PATH_LEN];
+    bool req_cab_pending[NUM_CABS];
+    bool req_cab_align[NUM_CABS];
 
     /* Scanned model files */
     int model_count;
@@ -225,19 +236,31 @@ typedef struct {
     char model_paths[MAX_MODELS][MAX_PATH_LEN];
     int current_model_index;
 
-    /* Cabinet IR, built by the loader thread and handed over like the
-     * model. pending_cab == CAB_NONE asks the audio thread to drop it. */
-    cab_conv_t *cab;     /* convolver, nullptr = no cabinet ("None") */
-    std::atomic<cab_conv_t *> pending_cab;
-    std::atomic<cab_conv_t *> retired_cab[RETIRE_SLOTS];
+    /* Cabinet IRs (index 0 = A, 1 = B), built by the loader thread and
+     * handed over like the model. pending_cab == CAB_NONE asks the audio
+     * thread to drop that cab. */
+    cab_conv_t *cab[NUM_CABS];     /* convolver, nullptr = no cabinet ("None") */
+    std::atomic<cab_conv_t *> pending_cab[NUM_CABS];
+    std::atomic<cab_conv_t *> retired_cab[NUM_CABS][RETIRE_SLOTS];
     std::atomic<bool> cab_bypass;  /* true = skip convolution; read by the worker */
-    char cab_name[MAX_NAME_LEN];
+    char cab_name[NUM_CABS][MAX_NAME_LEN];
+
+    /* Mixing two cabs, read by whichever thread runs the model. Blend: 0 =
+     * only A, 0.5 = both at full level, 1 = only B. Width: 1 = A left and
+     * B right, 0 = both in the middle. Invert flips a cab's polarity. */
+    std::atomic<float> cab_blend;
+    std::atomic<float> cab_width;
+    std::atomic<bool> cab_invert[NUM_CABS];
+    bool cab_align;                /* param thread: trim IR lead-in */
+    float mix_cur[4];              /* processing thread: L<-A, L<-B, R<-A, R<-B */
+    bool mix_valid;
+    float cab_b_buf[FRAMES_PER_BLOCK];
 
     /* Scanned cab files */
     int cab_count;
     char cab_names[MAX_CABS][MAX_NAME_LEN];
     char cab_paths[MAX_CABS][MAX_PATH_LEN];
-    int current_cab_index;  /* -1 = None */
+    int current_cab_index[NUM_CABS];  /* -1 = None */
 
     /* A2 slimmable quality (1.0 = full model, lower = cheaper). The audio
      * thread applies it when the model says that is realtime safe; otherwise
@@ -256,7 +279,8 @@ typedef struct {
 
     /* Audio buffers (avoid per-block allocation) */
     float mono_in[FRAMES_PER_BLOCK];
-    float mono_out[FRAMES_PER_BLOCK];
+    float out_l[FRAMES_PER_BLOCK];
+    float out_r[FRAMES_PER_BLOCK];
 
     /* Worker thread. The audio thread hands it one block at a time, only
      * when it is idle (done == submitted), and outputs the block it finished
@@ -264,7 +288,7 @@ typedef struct {
      * work_in/work_frames belong to the worker from submit until done;
      * work_out belongs to the audio thread whenever done == submitted.
      * The model, the cab and their hand-over slots belong to whichever
-     * thread runs process_mono; modes switch only while the worker is idle. */
+     * thread runs process_core; modes switch only while the worker is idle. */
     std::atomic<bool> threaded;      /* param: run the model on the worker */
     bool running_threaded;           /* audio thread: current mode */
     bool worker_started;
@@ -276,7 +300,8 @@ typedef struct {
     bool have_output;                /* work_out holds a block to play */
     int work_frames;
     float work_in[FRAMES_PER_BLOCK];
-    float work_out[FRAMES_PER_BLOCK];
+    float work_out_l[FRAMES_PER_BLOCK];
+    float work_out_r[FRAMES_PER_BLOCK];
     std::atomic<int> audio_cpu;      /* core the audio thread last ran on */
     uint32_t blocks;                 /* audio thread: blocks seen */
     int nprocs;
@@ -460,7 +485,7 @@ static void free_cab(cab_conv_t *c) {
 
 /* Read a cab IR and build its convolver. Loader thread only: file I/O,
  * allocation and FFTs. Returns nullptr on failure. */
-static cab_conv_t *build_cab(const char *path) {
+static cab_conv_t *build_cab(const char *path, bool align) {
     float *ir = (float *)calloc(MAX_IR_FILE_LEN, sizeof(float));
     if (!ir) return nullptr;
 
@@ -480,8 +505,25 @@ static cab_conv_t *build_cab(const char *path) {
             ir[ir_len - IR_FADE_TAPS + k] *= g;
         }
     }
+    int trimmed = 0;
+    if (align && ir_len > 0) {
+        float peak = 0.0f;
+        for (int k = 0; k < ir_len; k++) peak = fmaxf(peak, fabsf(ir[k]));
+        int onset = 0;
+        while (onset < ir_len && fabsf(ir[onset]) < peak * ALIGN_THRESHOLD) onset++;
+        trimmed = onset > ALIGN_PREROLL ? onset - ALIGN_PREROLL : 0;
+        if (trimmed > 0) {
+            memmove(ir, ir + trimmed, (size_t)(ir_len - trimmed) * sizeof(float));
+            ir_len -= trimmed;
+        }
+    }
     cab_conv_t *conv = ir_len > 0 ? cab_conv_create(ir, ir_len) : nullptr;
     free(ir);
+    if (trimmed > 0) {
+        char note[MAX_PATH_LEN + 64];
+        snprintf(note, sizeof(note), "NAM: aligned cab IR %s (lead-in of %d samples trimmed)", path, trimmed);
+        plugin_log(note);
+    }
 
     char msg[MAX_PATH_LEN + 96];
     if (conv)
@@ -497,7 +539,8 @@ static cab_conv_t *build_cab(const char *path) {
 static void free_retired(nam_instance_t *inst) {
     for (int i = 0; i < RETIRE_SLOTS; i++) {
         delete inst->retired_model[i].exchange(nullptr, std::memory_order_acq_rel);
-        free_cab(inst->retired_cab[i].exchange(nullptr, std::memory_order_acq_rel));
+        for (int c = 0; c < NUM_CABS; c++)
+            free_cab(inst->retired_cab[c][i].exchange(nullptr, std::memory_order_acq_rel));
     }
 }
 
@@ -507,17 +550,21 @@ static void free_retired(nam_instance_t *inst) {
 static void *model_loader_thread(void *arg) {
     nam_instance_t *inst = (nam_instance_t *)arg;
     char path[MAX_PATH_LEN];
-    char cab_path[MAX_PATH_LEN];
+    char cab_path[NUM_CABS][MAX_PATH_LEN];
+    bool want_cab[NUM_CABS], cab_align[NUM_CABS];
     char msg[MAX_PATH_LEN + 64];
 
     for (;;) {
         pthread_mutex_lock(&inst->req_lock);
         bool want_model = inst->req_pending;
-        bool want_cab = inst->req_cab_pending;
         memcpy(path, inst->req_path, MAX_PATH_LEN);
-        memcpy(cab_path, inst->req_cab_path, MAX_PATH_LEN);
         inst->req_pending = false;
-        inst->req_cab_pending = false;
+        for (int c = 0; c < NUM_CABS; c++) {
+            want_cab[c] = inst->req_cab_pending[c];
+            cab_align[c] = inst->req_cab_align[c];
+            memcpy(cab_path[c], inst->req_cab_path[c], MAX_PATH_LEN);
+            inst->req_cab_pending[c] = false;
+        }
         pthread_mutex_unlock(&inst->req_lock);
 
         free_retired(inst);
@@ -536,16 +583,17 @@ static void *model_loader_thread(void *arg) {
             plugin_log(msg);
         }
 
-        cab_conv_t *new_cab = nullptr;
-        if (want_cab)
-            new_cab = cab_path[0] ? build_cab(cab_path) : CAB_NONE;
+        cab_conv_t *new_cab[NUM_CABS] = {};
+        for (int c = 0; c < NUM_CABS; c++)
+            if (want_cab[c])
+                new_cab[c] = cab_path[c][0] ? build_cab(cab_path[c], cab_align[c]) : CAB_NONE;
 
         /* Publish under the lock, free AFTER unlocking: load requests take
          * req_lock on the SPI callback, and freeing a whole model inside it
          * would block it. The audio thread takes with exchange(), so a
          * non-null return is a publish it never saw, and ours to free. */
         NeuralAudio::NeuralModel *drop_model = nullptr;
-        cab_conv_t *drop_cab = nullptr;
+        cab_conv_t *drop_cab[NUM_CABS] = {};
         pthread_mutex_lock(&inst->req_lock);
         if (new_model) {
             if (inst->req_pending)
@@ -554,19 +602,22 @@ static void *model_loader_thread(void *arg) {
                 drop_model = inst->pending_model.exchange(new_model, std::memory_order_acq_rel);
             inst->has_model.store(true, std::memory_order_release);
         }
-        if (new_cab) {
-            if (inst->req_cab_pending)
-                drop_cab = new_cab;       /* superseded */
-            else
-                drop_cab = inst->pending_cab.exchange(new_cab, std::memory_order_acq_rel);
+        bool more = inst->req_pending;
+        for (int c = 0; c < NUM_CABS; c++) {
+            if (new_cab[c]) {
+                if (inst->req_cab_pending[c])
+                    drop_cab[c] = new_cab[c];   /* superseded */
+                else
+                    drop_cab[c] = inst->pending_cab[c].exchange(new_cab[c], std::memory_order_acq_rel);
+            }
+            more = more || inst->req_cab_pending[c];
         }
-        bool more = inst->req_pending || inst->req_cab_pending;
         if (!more)
             inst->loading.store(false, std::memory_order_release);
         pthread_mutex_unlock(&inst->req_lock);
 
         delete drop_model;
-        free_cab(drop_cab);
+        for (int c = 0; c < NUM_CABS; c++) free_cab(drop_cab[c]);
         if (!more) return nullptr;
     }
 }
@@ -620,25 +671,27 @@ static void load_model_async(nam_instance_t *inst, const char *path) {
     start_loader_unlock(inst);
 }
 
-/* Ask the loader for a cab (index >= 0) or for none (-1). The name and
- * index change now; the sound changes when the loader has built it. */
-static void request_cab(nam_instance_t *inst, int index) {
+/* Ask the loader for cab c (0 = A, 1 = B) to be file index (>= 0) or
+ * none (-1). The name and index change now; the sound changes when the
+ * loader has built it. */
+static void request_cab(nam_instance_t *inst, int c, int index) {
     if (index >= inst->cab_count) return;
     pthread_mutex_lock(&inst->req_lock);
     if (index >= 0) {
-        snprintf(inst->req_cab_path, MAX_PATH_LEN, "%s", inst->cab_paths[index]);
-        snprintf(inst->cab_name, MAX_NAME_LEN, "%s", inst->cab_names[index]);
+        snprintf(inst->req_cab_path[c], MAX_PATH_LEN, "%s", inst->cab_paths[index]);
+        snprintf(inst->cab_name[c], MAX_NAME_LEN, "%s", inst->cab_names[index]);
     } else {
-        inst->req_cab_path[0] = '\0';
-        inst->cab_name[0] = '\0';
+        inst->req_cab_path[c][0] = '\0';
+        inst->cab_name[c][0] = '\0';
     }
-    inst->current_cab_index = index;
-    inst->req_cab_pending = true;
+    inst->current_cab_index[c] = index;
+    inst->req_cab_align[c] = inst->cab_align;
+    inst->req_cab_pending[c] = true;
     start_loader_unlock(inst);
 }
 
-static void load_cab(nam_instance_t *inst, int index) { request_cab(inst, index); }
-static void unload_cab(nam_instance_t *inst) { request_cab(inst, -1); }
+static void load_cab(nam_instance_t *inst, int index) { request_cab(inst, 0, index); }
+static void unload_cab(nam_instance_t *inst) { request_cab(inst, 0, -1); }
 
 /* Audio thread: take a published model or cab, parking the old one in a
  * free retired slot. With no free slot the swap waits for a later block. */
@@ -659,12 +712,13 @@ static void take_published(nam_instance_t *inst) {
             inst->applied_quality = p->GetQualityScaleFactor();
         }
     }
-    slot = free_slot(inst->retired_cab);
-    if (slot >= 0) {
-        cab_conv_t *p = inst->pending_cab.exchange(nullptr, std::memory_order_acq_rel);
+    for (int c = 0; c < NUM_CABS; c++) {
+        slot = free_slot(inst->retired_cab[c]);
+        if (slot < 0) continue;
+        cab_conv_t *p = inst->pending_cab[c].exchange(nullptr, std::memory_order_acq_rel);
         if (p) {
-            if (inst->cab) inst->retired_cab[slot].store(inst->cab, std::memory_order_release);
-            inst->cab = (p == CAB_NONE) ? nullptr : p;
+            if (inst->cab[c]) inst->retired_cab[c][slot].store(inst->cab[c], std::memory_order_release);
+            inst->cab[c] = (p == CAB_NONE) ? nullptr : p;
         }
     }
 }
@@ -709,15 +763,14 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     strncpy(inst->module_dir, module_dir, MAX_PATH_LEN - 1);
     inst->model = nullptr;
     inst->pending_model.store(nullptr);
-    inst->pending_cab.store(nullptr);
+    for (int c = 0; c < NUM_CABS; c++) inst->pending_cab[c].store(nullptr);
     for (int i = 0; i < RETIRE_SLOTS; i++) {
         inst->retired_model[i].store(nullptr);
-        inst->retired_cab[i].store(nullptr);
+        for (int c = 0; c < NUM_CABS; c++) inst->retired_cab[c][i].store(nullptr);
     }
     inst->loading.store(false);
     pthread_mutex_init(&inst->req_lock, nullptr);
     inst->req_pending = false;
-    inst->req_cab_pending = false;
     inst->current_model_index = -1;
     inst->smart_bypass = true;
     inst->silent_blocks = 0;
@@ -743,11 +796,18 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     inst->quality.store(1.0f);
     inst->applied_quality = 1.0f;
 
-    /* Cabinet IR defaults */
-    inst->cab = nullptr;
+    /* Cabinet IR defaults: A gets the first cab below, B is None */
+    for (int c = 0; c < NUM_CABS; c++) {
+        inst->cab[c] = nullptr;
+        inst->cab_name[c][0] = '\0';
+        inst->current_cab_index[c] = -1;
+        inst->cab_invert[c].store(false);
+    }
     inst->cab_bypass = false;
-    inst->cab_name[0] = '\0';
-    inst->current_cab_index = -1;
+    inst->cab_blend.store(0.5f);
+    inst->cab_width.store(1.0f);
+    inst->cab_align = false;
+    inst->mix_valid = false;
 
     /* Defaults: input at 0.5 (-6dB), output at 0.5 (-6dB) */
     inst->input_level = 0.5f;
@@ -798,11 +858,13 @@ static void v2_destroy_instance(void *instance) {
 
     /* Models and cabs in every hand-over slot */
     delete inst->pending_model.load(std::memory_order_acquire);
-    free_cab(inst->pending_cab.load(std::memory_order_acquire));
     free_retired(inst);
     delete inst->model;
     delete inst->loader;
-    free_cab(inst->cab);
+    for (int c = 0; c < NUM_CABS; c++) {
+        free_cab(inst->pending_cab[c].load(std::memory_order_acquire));
+        free_cab(inst->cab[c]);
+    }
 
     pthread_mutex_destroy(&inst->req_lock);
 
@@ -810,14 +872,15 @@ static void v2_destroy_instance(void *instance) {
     plugin_log("NAM: instance destroyed");
 }
 
-/* Run the model and cab over one mono block. Called by whichever thread
- * owns them at the time: the worker, or the audio thread when not threaded.
- * Takes a newly loaded model or cab first. */
-static void process_mono(nam_instance_t *inst, const float *in, float *out, int n) {
+/* Run the model and the cabs over one block of mono input, into left and
+ * right. Called by whichever thread owns them at the time: the worker, or
+ * the audio thread when not threaded. Takes newly loaded ones first. */
+static void process_core(nam_instance_t *inst, const float *in, float *out_l, float *out_r, int n) {
     take_published(inst);
 
     if (!inst->model) {
-        memcpy(out, in, (size_t)n * sizeof(float));
+        memcpy(out_l, in, (size_t)n * sizeof(float));
+        memcpy(out_r, in, (size_t)n * sizeof(float));
         return;
     }
 
@@ -829,11 +892,57 @@ static void process_mono(nam_instance_t *inst, const float *in, float *out, int 
     }
 
     /* NeuralAudio takes a non-const input pointer but does not write it */
-    inst->model->Process(const_cast<float *>(in), out, (size_t)n);
+    inst->model->Process(const_cast<float *>(in), out_l, (size_t)n);
 
     /* The convolver works in whole CAB_BLOCK blocks - the host's block size. */
-    if (!inst->cab_bypass && inst->cab && n == CAB_BLOCK)
-        cab_conv_process(inst->cab, out);
+    bool convolve = !inst->cab_bypass && n == CAB_BLOCK;
+    cab_conv_t *cab_a = convolve ? inst->cab[0] : nullptr;
+    cab_conv_t *cab_b = convolve ? inst->cab[1] : nullptr;
+
+    if (!cab_b) {
+        /* One cabinet (or none): mono, the same in both channels */
+        if (cab_a) cab_conv_process(cab_a, out_l);
+        if (inst->cab_invert[0].load(std::memory_order_relaxed))
+            for (int i = 0; i < n; i++) out_l[i] = -out_l[i];
+        memcpy(out_r, out_l, (size_t)n * sizeof(float));
+        inst->mix_valid = false;
+        return;
+    }
+
+    /* Two cabinets: A (or the dry model, when A is None) and B */
+    memcpy(inst->cab_b_buf, out_l, (size_t)n * sizeof(float));
+    if (cab_a) cab_conv_process(cab_a, out_l);
+    cab_conv_process(cab_b, inst->cab_b_buf);
+
+    float blend = inst->cab_blend.load(std::memory_order_relaxed);
+    float width = inst->cab_width.load(std::memory_order_relaxed);
+    float ga = fminf(1.0f, 2.0f * (1.0f - blend));
+    float gb = fminf(1.0f, 2.0f * blend);
+    if (inst->cab_invert[0].load(std::memory_order_relaxed)) ga = -ga;
+    if (inst->cab_invert[1].load(std::memory_order_relaxed)) gb = -gb;
+    float target[4] = {
+        ga * 0.5f * (1.0f + width),   /* L <- A */
+        gb * 0.5f * (1.0f - width),   /* L <- B */
+        ga * 0.5f * (1.0f - width),   /* R <- A */
+        gb * 0.5f * (1.0f + width),   /* R <- B */
+    };
+    if (!inst->mix_valid) {
+        memcpy(inst->mix_cur, target, sizeof(target));
+        inst->mix_valid = true;
+    }
+
+    /* Ramp from last block's mix to this one's, so turning a knob doesn't
+     * step. */
+    float step[4];
+    for (int k = 0; k < 4; k++) step[k] = (target[k] - inst->mix_cur[k]) / (float)n;
+    float c[4] = { inst->mix_cur[0], inst->mix_cur[1], inst->mix_cur[2], inst->mix_cur[3] };
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < 4; k++) c[k] += step[k];
+        float a = out_l[i], b = inst->cab_b_buf[i];
+        out_l[i] = c[0] * a + c[1] * b;
+        out_r[i] = c[2] * a + c[3] * b;
+    }
+    memcpy(inst->mix_cur, target, sizeof(target));
 }
 
 /* Keep the worker off the core the audio thread runs on. */
@@ -868,7 +977,7 @@ static void *worker_thread(void *arg) {
         }
 
         uint32_t seq = inst->submitted.load(std::memory_order_acquire);
-        process_mono(inst, inst->work_in, inst->work_out, inst->work_frames);
+        process_core(inst, inst->work_in, inst->work_out_l, inst->work_out_r, inst->work_frames);
         inst->done.store(seq, std::memory_order_release);
     }
     return nullptr;
@@ -928,19 +1037,17 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
         inst->have_output = false;
     }
 
-    const float *result = nullptr;
     int result_frames = 0;
     if (!inst->running_threaded) {
         if (idle) {
-            process_mono(inst, inst->mono_in, inst->mono_out, n);
-            result = inst->mono_out;
+            process_core(inst, inst->mono_in, inst->out_l, inst->out_r, n);
             result_frames = n;
         }
     } else if (idle) {
         /* Play what the worker finished last block, then hand it this one */
         if (inst->have_output) {
-            memcpy(inst->mono_out, inst->work_out, (size_t)inst->work_frames * sizeof(float));
-            result = inst->mono_out;
+            memcpy(inst->out_l, inst->work_out_l, (size_t)inst->work_frames * sizeof(float));
+            memcpy(inst->out_r, inst->work_out_r, (size_t)inst->work_frames * sizeof(float));
             result_frames = inst->work_frames;
         }
         memcpy(inst->work_in, inst->mono_in, (size_t)n * sizeof(float));
@@ -956,10 +1063,10 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
     /* Convert back to stereo int16; silence where there is no result */
     float og = inst->output_gain;
     for (int i = 0; i < n; i++) {
-        float s = i < result_frames ? clampf(result[i] * og, -1.0f, 1.0f) : 0.0f;
-        int16_t sample = (int16_t)(s * 32767.0f);
-        audio_inout[i * 2]     = sample;
-        audio_inout[i * 2 + 1] = sample;
+        float l = i < result_frames ? clampf(inst->out_l[i] * og, -1.0f, 1.0f) : 0.0f;
+        float r = i < result_frames ? clampf(inst->out_r[i] * og, -1.0f, 1.0f) : 0.0f;
+        audio_inout[i * 2]     = (int16_t)(l * 32767.0f);
+        audio_inout[i * 2 + 1] = (int16_t)(r * 32767.0f);
     }
 }
 
@@ -1051,22 +1158,38 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             inst->current_model_index = target_model;
             load_model_async(inst, inst->model_paths[target_model]);
         }
-        /* Cab: same name-first / index-fallback pattern. A saved index of
+        /* Align first: the cab requests below are built with it. */
+        if (nam_json_get_int(val, "cab_align", &i) == 0)
+            inst->cab_align = (i != 0);
+        /* Cabs: same name-first / index-fallback pattern. A saved index of
          * -1 with no name is "None" (or no cabs existed when saved) and
-         * must win over the default cab loaded at create time. */
-        int target_cab = -1;
-        bool saved_none = false;
-        name[0] = '\0';
-        if (nam_json_get_string(val, "cab_name", name, sizeof(name)) > 0)
-            target_cab = nam_find_name(inst->cab_names, inst->cab_count, name);
-        if (target_cab < 0 && nam_json_get_int(val, "cab_index", &i) == 0) {
-            if (i >= 0 && i < inst->cab_count) target_cab = i;
-            else if (i == -1 && !name[0]) saved_none = true;
+         * must win over the default cab loaded at create time. A state
+         * without Cab B (saved before it existed) leaves B as it is. */
+        static const char *name_keys[NUM_CABS] = { "cab_name", "cab_b_name" };
+        static const char *index_keys[NUM_CABS] = { "cab_index", "cab_b_index" };
+        for (int c = 0; c < NUM_CABS; c++) {
+            int target_cab = -1;
+            bool saved_none = false;
+            name[0] = '\0';
+            if (nam_json_get_string(val, name_keys[c], name, sizeof(name)) > 0)
+                target_cab = nam_find_name(inst->cab_names, inst->cab_count, name);
+            if (target_cab < 0 && nam_json_get_int(val, index_keys[c], &i) == 0) {
+                if (i >= 0 && i < inst->cab_count) target_cab = i;
+                else if (i == -1 && !name[0]) saved_none = true;
+            }
+            if (target_cab >= 0 && target_cab != inst->current_cab_index[c])
+                request_cab(inst, c, target_cab);
+            else if (saved_none && inst->current_cab_index[c] != -1)
+                request_cab(inst, c, -1);
         }
-        if (target_cab >= 0 && target_cab != inst->current_cab_index)
-            load_cab(inst, target_cab);
-        else if (saved_none && inst->current_cab_index != -1)
-            unload_cab(inst);
+        if (nam_json_get_float(val, "cab_blend", &f) == 0)
+            inst->cab_blend.store(clampf(f, 0.0f, 1.0f), std::memory_order_relaxed);
+        if (nam_json_get_float(val, "cab_width", &f) == 0)
+            inst->cab_width.store(clampf(f, 0.0f, 1.0f), std::memory_order_relaxed);
+        if (nam_json_get_int(val, "cab_a_phase", &i) == 0)
+            inst->cab_invert[0].store(i != 0, std::memory_order_relaxed);
+        if (nam_json_get_int(val, "cab_b_phase", &i) == 0)
+            inst->cab_invert[1].store(i != 0, std::memory_order_relaxed);
         if (nam_json_get_int(val, "cab_bypass", &i) == 0)
             inst->cab_bypass = (i != 0);
         if (nam_json_get_float(val, "quality", &f) == 0)
@@ -1093,12 +1216,30 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     } else if (strcmp(key, "model") == 0) {
         /* Direct path load */
         load_model_async(inst, val);
-    } else if (strcmp(key, "cab_index") == 0) {
+    } else if (strcmp(key, "cab_index") == 0 || strcmp(key, "cab_b_index") == 0) {
+        int c = key[4] == 'b' ? 1 : 0;
         int idx = atoi(val);
-        if (idx == -1 && inst->current_cab_index != -1) {
-            unload_cab(inst);
-        } else if (idx >= 0 && idx < inst->cab_count && idx != inst->current_cab_index) {
-            load_cab(inst, idx);
+        if (idx == -1 && inst->current_cab_index[c] != -1) {
+            request_cab(inst, c, -1);
+        } else if (idx >= 0 && idx < inst->cab_count && idx != inst->current_cab_index[c]) {
+            request_cab(inst, c, idx);
+        }
+    } else if (strcmp(key, "cab_blend") == 0) {
+        inst->cab_blend.store(clampf(atof(val), 0.0f, 1.0f), std::memory_order_relaxed);
+    } else if (strcmp(key, "cab_width") == 0) {
+        inst->cab_width.store(clampf(atof(val), 0.0f, 1.0f), std::memory_order_relaxed);
+    } else if (strcmp(key, "cab_a_phase") == 0) {
+        inst->cab_invert[0].store(atoi(val) != 0, std::memory_order_relaxed);
+    } else if (strcmp(key, "cab_b_phase") == 0) {
+        inst->cab_invert[1].store(atoi(val) != 0, std::memory_order_relaxed);
+    } else if (strcmp(key, "cab_align") == 0) {
+        bool align = atoi(val) != 0;
+        if (align != inst->cab_align) {
+            inst->cab_align = align;
+            /* Rebuild the loaded cabs with or without their lead-in */
+            for (int c = 0; c < NUM_CABS; c++)
+                if (inst->current_cab_index[c] >= 0)
+                    request_cab(inst, c, inst->current_cab_index[c]);
         }
     } else if (strcmp(key, "cab_bypass") == 0) {
         inst->cab_bypass = (atoi(val) != 0);
@@ -1127,10 +1268,19 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             "{\"input_level\":%.4f,\"output_level\":%.4f,"
             "\"model_index\":%d,\"model_name\":\"%s\","
             "\"cab_index\":%d,\"cab_name\":\"%s\","
+            "\"cab_b_index\":%d,\"cab_b_name\":\"%s\","
+            "\"cab_blend\":%.4f,\"cab_width\":%.4f,"
+            "\"cab_a_phase\":%d,\"cab_b_phase\":%d,\"cab_align\":%d,"
             "\"cab_bypass\":%d,\"quality\":%.2f,\"smart_bypass\":%d,\"threaded\":%d}",
             inst->input_level, inst->output_level,
             inst->current_model_index, inst->model_name,
-            inst->current_cab_index, inst->cab_name,
+            inst->current_cab_index[0], inst->cab_name[0],
+            inst->current_cab_index[1], inst->cab_name[1],
+            inst->cab_blend.load(std::memory_order_relaxed),
+            inst->cab_width.load(std::memory_order_relaxed),
+            inst->cab_invert[0].load(std::memory_order_relaxed) ? 1 : 0,
+            inst->cab_invert[1].load(std::memory_order_relaxed) ? 1 : 0,
+            inst->cab_align ? 1 : 0,
             inst->cab_bypass ? 1 : 0,
             inst->quality.load(std::memory_order_acquire),
             inst->smart_bypass ? 1 : 0,
@@ -1177,19 +1327,33 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     if (strcmp(key, "loading") == 0)
         return snprintf(buf, buf_len, "%d", inst->loading.load(std::memory_order_acquire) ? 1 : 0);
 
-    /* Cabinet params */
+    /* Cabinet params (cab_* = A, cab_b_* = B) */
     if (strcmp(key, "cab_name") == 0)
-        return snprintf(buf, buf_len, "%s", inst->cab_name[0] ? inst->cab_name : "None");
+        return snprintf(buf, buf_len, "%s", inst->cab_name[0][0] ? inst->cab_name[0] : "None");
+    if (strcmp(key, "cab_b_name") == 0)
+        return snprintf(buf, buf_len, "%s", inst->cab_name[1][0] ? inst->cab_name[1] : "None");
     if (strcmp(key, "cab_count") == 0)
         return snprintf(buf, buf_len, "%d", inst->cab_count);
     if (strcmp(key, "cab_index") == 0)
-        return snprintf(buf, buf_len, "%d", inst->current_cab_index);
+        return snprintf(buf, buf_len, "%d", inst->current_cab_index[0]);
+    if (strcmp(key, "cab_b_index") == 0)
+        return snprintf(buf, buf_len, "%d", inst->current_cab_index[1]);
+    if (strcmp(key, "cab_blend") == 0)
+        return snprintf(buf, buf_len, "%.2f", inst->cab_blend.load(std::memory_order_relaxed));
+    if (strcmp(key, "cab_width") == 0)
+        return snprintf(buf, buf_len, "%.2f", inst->cab_width.load(std::memory_order_relaxed));
+    if (strcmp(key, "cab_a_phase") == 0)
+        return snprintf(buf, buf_len, "%d", inst->cab_invert[0].load(std::memory_order_relaxed) ? 1 : 0);
+    if (strcmp(key, "cab_b_phase") == 0)
+        return snprintf(buf, buf_len, "%d", inst->cab_invert[1].load(std::memory_order_relaxed) ? 1 : 0);
+    if (strcmp(key, "cab_align") == 0)
+        return snprintf(buf, buf_len, "%d", inst->cab_align ? 1 : 0);
     if (strcmp(key, "cab_bypass") == 0)
         return snprintf(buf, buf_len, "%d", inst->cab_bypass ? 1 : 0);
 
     /* Dynamic cab list for Shadow UI browser - rescan each time. "None"
      * leads the list; the browser writes an item's index to cab_index. */
-    if (strcmp(key, "cab_list") == 0) {
+    if (strcmp(key, "cab_list") == 0 || strcmp(key, "cab_b_list") == 0) {
         scan_cabs(inst);
 
         int written = 0;
@@ -1212,16 +1376,22 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
                 "\"root\":{"
                     "\"label\":\"NAM\","
                     "\"children\":null,"
-                    "\"knobs\":[\"input_level\",\"output_level\"],"
+                    "\"knobs\":[\"input_level\",\"output_level\",\"cab_blend\",\"cab_width\"],"
                     "\"params\":["
                         "{\"key\":\"input_level\",\"label\":\"Input\"},"
                         "{\"key\":\"output_level\",\"label\":\"Output\"},"
+                        "{\"key\":\"cab_blend\",\"label\":\"Blend\"},"
+                        "{\"key\":\"cab_width\",\"label\":\"Width\"},"
                         "{\"key\":\"cab_bypass\",\"label\":\"Cab Bypass\"},"
+                        "{\"key\":\"cab_a_phase\",\"label\":\"Phase A\"},"
+                        "{\"key\":\"cab_b_phase\",\"label\":\"Phase B\"},"
+                        "{\"key\":\"cab_align\",\"label\":\"Align\"},"
                         "{\"key\":\"quality\",\"label\":\"A2 Quality\"},"
                         "{\"key\":\"smart_bypass\",\"label\":\"Smart Bypass\"},"
                         "{\"key\":\"threaded\",\"label\":\"Threaded\"},"
                         "{\"level\":\"models\",\"label\":\"Choose Model\"},"
-                        "{\"level\":\"cabs\",\"label\":\"Choose Cabinet\"}"
+                        "{\"level\":\"cabs\",\"label\":\"Choose Cabinet A\"},"
+                        "{\"level\":\"cabs_b\",\"label\":\"Choose Cabinet B\"}"
                     "]"
                 "},"
                 "\"models\":{"
@@ -1233,9 +1403,17 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
                     "\"params\":[]"
                 "},"
                 "\"cabs\":{"
-                    "\"label\":\"Cabinet\","
+                    "\"label\":\"Cabinet A\","
                     "\"items_param\":\"cab_list\","
                     "\"select_param\":\"cab_index\","
+                    "\"children\":null,"
+                    "\"knobs\":[],"
+                    "\"params\":[]"
+                "},"
+                "\"cabs_b\":{"
+                    "\"label\":\"Cabinet B\","
+                    "\"items_param\":\"cab_b_list\","
+                    "\"select_param\":\"cab_b_index\","
                     "\"children\":null,"
                     "\"knobs\":[],"
                     "\"params\":[]"

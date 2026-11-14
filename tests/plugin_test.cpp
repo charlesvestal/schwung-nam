@@ -112,7 +112,8 @@ static std::vector<float> run_block_stereo(void *inst, int at, float amp, std::v
 }
 
 static bool idle(nam_instance_t *inst) {
-    return !inst->loading.load() && !inst->pending_model.load() && !inst->pending_cab.load();
+    return !inst->loading.load() && !inst->pending_model.load() &&
+           !inst->pending_cab[0].load() && !inst->pending_cab[1].load();
 }
 
 /* Let the loader finish, playing silent blocks meanwhile (time passes). */
@@ -195,7 +196,7 @@ static void test_defaults_and_cab_switch() {
 
     api->set_param(inst, "cab_index", "-1");
     settle(inst);
-    CHECK(ni->cab == nullptr, "None leaves no convolver");
+    CHECK(ni->cab[0] == nullptr, "None leaves no convolver");
     CHECK(param(inst, "cab_name") == "None", "None by name, got %s", param(inst, "cab_name").c_str());
     y = response(inst, 10, 0.25f);
     CHECK(peak_at(y) == 10 && fabsf(y[10] - 0.25f) < TOL, "no cab: peak %d = %f", peak_at(y), y[peak_at(y)]);
@@ -283,8 +284,8 @@ static void test_resample_and_cap() {
 
     api->set_param(inst, "cab_index", "3");
     settle(inst);
-    CHECK(ni->cab && ni->cab->parts == MAX_IR_LEN / CAB_BLOCK, "long IR capped: %d partitions",
-          ni->cab ? ni->cab->parts : -1);
+    CHECK(ni->cab[0] && ni->cab[0]->parts == MAX_IR_LEN / CAB_BLOCK, "long IR capped: %d partitions",
+          ni->cab[0] ? ni->cab[0]->parts : -1);
     destroy(inst);
 }
 
@@ -362,6 +363,94 @@ static void test_threaded() {
     destroy(inst);
 }
 
+/* Response of both channels to an impulse of amp at sample at. */
+static void stereo_response(void *inst, int at, float amp, std::vector<float> *l, std::vector<float> *r) {
+    for (int tries = 0; tries < 4; tries++) {
+        usleep(2900);
+        *l = run_block_stereo(inst, tries == 0 ? at : -1, amp, r);
+        float peak = 0;
+        for (int i = 0; i < FRAMES_PER_BLOCK; i++) peak = fmaxf(peak, fmaxf(fabsf((*l)[i]), fabsf((*r)[i])));
+        if (peak > 1e-4f) return;
+    }
+}
+
+/* Cab A = identity, Cab B = 5 samples late at half level. Impulse 0.25 at
+ * sample 10: A answers 0.25 at 10, B answers 0.125 at 15. */
+static void test_dual_cab() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "smart_bypass", "0");
+    std::vector<float> l, r;
+
+    /* B None: mono, both channels the same, as before Cab B existed */
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.25f) < TOL && fabsf(r[10] - 0.25f) < TOL, "B None: mono (%f, %f)", l[10], r[10]);
+    CHECK(param(inst, "cab_b_name") == "None", "B starts as None: %s", param(inst, "cab_b_name").c_str());
+
+    api->set_param(inst, "cab_b_index", "1");
+    settle(inst);
+    CHECK(ni->cab[1] != nullptr, "B loaded");
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.25f) < TOL && fabsf(l[15]) < TOL, "width 1: A left (%f, %f)", l[10], l[15]);
+    CHECK(fabsf(r[15] - 0.125f) < TOL && fabsf(r[10]) < TOL, "width 1: B right (%f, %f)", r[15], r[10]);
+
+    api->set_param(inst, "cab_width", "0");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.125f) < TOL && fabsf(l[15] - 0.0625f) < TOL, "width 0: average left (%f, %f)", l[10], l[15]);
+    CHECK(fabsf(r[10] - l[10]) < TOL && fabsf(r[15] - l[15]) < TOL, "width 0: same right");
+
+    api->set_param(inst, "cab_width", "1");
+    api->set_param(inst, "cab_blend", "0");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.25f) < TOL && fabsf(r[15]) < TOL, "blend 0: only A (%f, %f)", l[10], r[15]);
+    api->set_param(inst, "cab_blend", "1");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10]) < TOL && fabsf(r[15] - 0.125f) < TOL, "blend 1: only B (%f, %f)", l[10], r[15]);
+
+    api->set_param(inst, "cab_blend", "0.5");
+    api->set_param(inst, "cab_b_phase", "1");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(r[15] + 0.125f) < TOL && fabsf(l[10] - 0.25f) < TOL, "phase B inverts B only (%f, %f)", r[15], l[10]);
+    api->set_param(inst, "cab_b_phase", "0");
+
+    /* Align: the 48 kHz cab starts 2 ms late; aligned it starts at once */
+    api->set_param(inst, "cab_b_index", "2");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(r[10 + 88]) > 0.05f, "unaligned B: 88 samples late (%f)", r[98]);
+    api->set_param(inst, "cab_align", "1");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    int pk = peak_at(r);
+    CHECK(pk >= 10 && pk <= 10 + 2 * ALIGN_PREROLL + 2, "aligned B starts with A: peak at %d", pk);
+
+    /* State: B, blend, width, phases and align come back */
+    api->set_param(inst, "cab_blend", "0.3");
+    api->set_param(inst, "cab_width", "0.7");
+    api->set_param(inst, "cab_a_phase", "1");
+    std::string state = param(inst, "state");
+    void *b = make_instance();
+    api->set_param(b, "state", state.c_str());
+    settle(b);
+    CHECK(param(b, "cab_b_index") == "2", "B restored: %s", param(b, "cab_b_index").c_str());
+    CHECK(param(b, "cab_blend") == "0.30" && param(b, "cab_width") == "0.70", "blend/width restored");
+    CHECK(param(b, "cab_a_phase") == "1" && param(b, "cab_align") == "1", "phase/align restored");
+
+    /* A state from before Cab B leaves B alone (None) */
+    void *c = make_instance();
+    api->set_param(c, "state", "{\"input_level\":0.6667,\"cab_index\":1,\"cab_name\":\"d5\"}");
+    settle(c);
+    CHECK(param(c, "cab_b_index") == "-1", "old state: B stays None (%s)", param(c, "cab_b_index").c_str());
+
+    destroy(inst);
+    destroy(b);
+    destroy(c);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -389,6 +478,7 @@ int main() {
     test_smart_bypass();
     test_subfolders();
     test_threaded();
+    test_dual_cab();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",

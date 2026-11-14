@@ -43,17 +43,44 @@
         "Knob 2: Output",
         " Output level",
         "",
-        "Cab Bypass:",
-        " Skip cabinet IR",
-        " (via menu)",
-        "",
         "Choose Model and",
-        "Choose Cabinet via",
+        "Choose Cabinet A via",
         "the navigation menu.",
         "",
         "Cabinet None: no IR,",
         " for models that",
-        " already include a cab"
+        " already include a cab",
+        "",
+        "Cab Bypass:",
+        " Skip both cab IRs",
+        " (via menu)"
+      ]
+    },
+    {
+      "title": "Two Cabinets",
+      "lines": [
+        "Choose Cabinet B to",
+        "run a second cab",
+        "beside A. B None:",
+        "mono, as one cab.",
+        "",
+        "Knob 3: Blend",
+        " 0: only A",
+        " 50%: both full",
+        " 100%: only B",
+        "",
+        "Knob 4: Width",
+        " 100%: A left,",
+        " B right",
+        " 0: both centred",
+        "",
+        "Phase A / Phase B:",
+        " invert that cab",
+        "",
+        "Align: line up the",
+        " IRs' starts, so a",
+        " blend doesn't sound",
+        " hollow"
       ]
     }
   ]
