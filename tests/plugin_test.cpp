@@ -1,0 +1,294 @@
+/*
+ * plugin_test - drives the real nam_plugin.cpp through its audio FX API,
+ * with tests/stub/NeuralAudio standing in for the models (a model is a
+ * gain). The main thread plays the SPI callback: it calls process_block,
+ * set_param and get_param, as Schwung does. Checks that models and cabs
+ * load off that thread, swap in whole, are never freed on it, and that
+ * state round-trips.
+ *
+ *   tests/run.sh            # plain, ASan+UBSan, TSan
+ */
+#include "../src/dsp/nam_plugin.cpp"
+
+#include <cassert>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+
+static int failures = 0;
+#define CHECK(cond, ...)                                              \
+    do {                                                              \
+        if (!(cond)) {                                                \
+            failures++;                                               \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);      \
+            fprintf(stderr, __VA_ARGS__);                             \
+            fprintf(stderr, "\n");                                    \
+        }                                                             \
+    } while (0)
+
+static bool verbose = getenv("VERBOSE") != nullptr;
+static void test_log(const char *msg) {
+    if (verbose) fprintf(stderr, "  log: %s\n", msg);
+}
+
+static std::string g_dir;
+
+static void write_file(const std::string &path, const std::string &body) {
+    FILE *f = fopen(path.c_str(), "w");
+    assert(f);
+    fputs(body.c_str(), f);
+    fclose(f);
+}
+
+/* Mono 16-bit WAV of the given samples at the given rate. */
+static void write_wav(const std::string &path, const std::vector<float> &x, int rate) {
+    FILE *f = fopen(path.c_str(), "wb");
+    assert(f);
+    uint32_t data = (uint32_t)x.size() * 2, riff = 36 + data, fmt_len = 16, byte_rate = rate * 2;
+    uint16_t pcm = 1, ch = 1, align = 2, bits = 16;
+    uint32_t r = (uint32_t)rate;
+    fwrite("RIFF", 1, 4, f); fwrite(&riff, 4, 1, f); fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f); fwrite(&fmt_len, 4, 1, f);
+    fwrite(&pcm, 2, 1, f); fwrite(&ch, 2, 1, f); fwrite(&r, 4, 1, f);
+    fwrite(&byte_rate, 4, 1, f); fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&data, 4, 1, f);
+    for (float v : x) {
+        int16_t s = (int16_t)lrintf(v * 32767.0f);
+        fwrite(&s, 2, 1, f);
+    }
+    fclose(f);
+}
+
+static std::vector<float> impulse(int len, int at, float amp) {
+    std::vector<float> x(len, 0.0f);
+    x[at] = amp;
+    return x;
+}
+
+static void make_module_dir() {
+    const char *tmp = getenv("TMPDIR");
+    std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/nam_plugin_test.XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    assert(mkdtemp(buf.data()));
+    g_dir = buf.data();
+    mkdir((g_dir + "/models").c_str(), 0755);
+    mkdir((g_dir + "/cabs").c_str(), 0755);
+    write_file(g_dir + "/models/a.nam", "gain=1.0");
+    write_file(g_dir + "/models/b.nam", "gain=0.5");
+    write_file(g_dir + "/models/c-bad.nam", "not a model");
+    write_wav(g_dir + "/cabs/d0.wav", impulse(64, 0, 1.0f), 44100);   /* identity */
+    write_wav(g_dir + "/cabs/d5.wav", impulse(64, 5, 0.5f), 44100);   /* 5 samples late, half */
+}
+
+static audio_fx_api_v2_t *api;
+
+/* One block through process_block: an impulse of amp at sample at, both
+ * channels. Returns the left channel as floats. */
+static std::vector<float> run_block(void *inst, int at, float amp) {
+    int16_t io[FRAMES_PER_BLOCK * 2] = {0};
+    if (at >= 0) io[at * 2] = io[at * 2 + 1] = (int16_t)lrintf(amp * 32767.0f);
+    api->process_block(inst, io, FRAMES_PER_BLOCK);
+    std::vector<float> out(FRAMES_PER_BLOCK);
+    for (int i = 0; i < FRAMES_PER_BLOCK; i++) out[i] = io[i * 2] / 32767.0f;
+    return out;
+}
+
+static std::vector<float> run_block_stereo(void *inst, int at, float amp, std::vector<float> *right) {
+    int16_t io[FRAMES_PER_BLOCK * 2] = {0};
+    if (at >= 0) io[at * 2] = io[at * 2 + 1] = (int16_t)lrintf(amp * 32767.0f);
+    api->process_block(inst, io, FRAMES_PER_BLOCK);
+    std::vector<float> out(FRAMES_PER_BLOCK);
+    right->assign(FRAMES_PER_BLOCK, 0.0f);
+    for (int i = 0; i < FRAMES_PER_BLOCK; i++) {
+        out[i] = io[i * 2] / 32767.0f;
+        (*right)[i] = io[i * 2 + 1] / 32767.0f;
+    }
+    return out;
+}
+
+static bool idle(nam_instance_t *inst) {
+    return !inst->loading.load() && !inst->pending_model.load() && !inst->pending_cab.load();
+}
+
+/* Let the loader finish, playing silent blocks meanwhile (time passes). */
+static void settle(void *instance) {
+    nam_instance_t *inst = (nam_instance_t *)instance;
+    for (int i = 0; i < 2000 && !idle(inst); i++) {
+        run_block(instance, -1, 0.0f);
+        usleep(1000);
+    }
+    /* Flush the pipeline (the threaded path is one block behind). */
+    for (int i = 0; i < 4; i++) run_block(instance, -1, 0.0f);
+    CHECK(idle(inst), "loader didn't settle");
+}
+
+/* Play an impulse and return the block that carries the response,
+ * whichever of the next few blocks that is (threaded = one block late). */
+static std::vector<float> response(void *inst, int at, float amp) {
+    std::vector<float> out = run_block(inst, at, amp);
+    for (int i = 0; i < 3; i++) {
+        float peak = 0;
+        for (float v : out) peak = fmaxf(peak, fabsf(v));
+        if (peak > 1e-4f) return out;
+        out = run_block(inst, -1, 0.0f);
+    }
+    return out;
+}
+
+static int peak_at(const std::vector<float> &x) {
+    int k = 0;
+    for (int i = 1; i < (int)x.size(); i++)
+        if (fabsf(x[i]) > fabsf(x[k])) k = i;
+    return k;
+}
+
+/* create/destroy run on a normal thread in Schwung, not the callback:
+ * frees there don't count. */
+static void destroy(void *inst) {
+    stub::audio_thread_set = false;
+    api->destroy_instance(inst);
+    stub::audio_thread_set = true;
+}
+
+static std::string param(void *inst, const char *key) {
+    char buf[8192];
+    int n = api->get_param(inst, key, buf, sizeof(buf));
+    return n >= 0 ? std::string(buf, std::min(n, (int)sizeof(buf) - 1)) : std::string("<none>");
+}
+
+static void *make_instance() {
+    void *inst = api->create_instance(g_dir.c_str(), nullptr);
+    assert(inst);
+    /* unity gain both sides: knob 2/3 is 0 dB */
+    api->set_param(inst, "input_level", "0.666667");
+    api->set_param(inst, "output_level", "0.666667");
+    settle(inst);
+    return inst;
+}
+
+static const float TOL = 2.5f / 32767.0f;
+
+static void test_defaults_and_cab_switch() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    CHECK(param(inst, "model_name") == "a", "first model is a, got %s", param(inst, "model_name").c_str());
+    CHECK(param(inst, "cab_index") == "0", "first cab, got %s", param(inst, "cab_index").c_str());
+
+    std::vector<float> y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 10 && fabsf(y[10] - 0.25f) < TOL, "identity cab: peak %d = %f", peak_at(y), y[peak_at(y)]);
+
+    api->set_param(inst, "cab_index", "1");
+    settle(inst);
+    y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "d5 cab: peak %d = %f", peak_at(y), y[peak_at(y)]);
+
+    api->set_param(inst, "cab_index", "-1");
+    settle(inst);
+    CHECK(ni->cab == nullptr, "None leaves no convolver");
+    CHECK(param(inst, "cab_name") == "None", "None by name, got %s", param(inst, "cab_name").c_str());
+    y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 10 && fabsf(y[10] - 0.25f) < TOL, "no cab: peak %d = %f", peak_at(y), y[peak_at(y)]);
+
+    destroy(inst);
+}
+
+static void test_model_switch_and_bad_model() {
+    void *inst = make_instance();
+    api->set_param(inst, "cab_index", "-1");
+    api->set_param(inst, "model_index", "1");   /* b: gain 0.5 */
+    settle(inst);
+    std::vector<float> y = response(inst, 20, 0.5f);
+    CHECK(fabsf(y[20] - 0.25f) < TOL, "model b halves: %f", y[20]);
+
+    api->set_param(inst, "model_index", "2");   /* c-bad: fails to load */
+    settle(inst);
+    y = response(inst, 20, 0.5f);
+    CHECK(fabsf(y[20] - 0.25f) < TOL, "a failed load keeps b playing: %f", y[20]);
+    destroy(inst);
+}
+
+/* Requests faster than loads finish, interleaved with audio: the last one
+ * wins, nothing is freed on the audio thread, nothing leaks. */
+static void test_request_storm() {
+    void *inst = make_instance();
+    for (int i = 0; i < 200; i++) {
+        char v[8];
+        snprintf(v, sizeof(v), "%d", i % 2);
+        api->set_param(inst, "cab_index", v);
+        if (i % 7 == 0) api->set_param(inst, "model_index", (i / 7) % 2 ? "1" : "0");
+        run_block(inst, i % FRAMES_PER_BLOCK, 0.1f);
+        if (i % 3 == 0) usleep(500);
+    }
+    api->set_param(inst, "model_index", "1");
+    api->set_param(inst, "cab_index", "1");
+    settle(inst);
+    std::vector<float> y = response(inst, 10, 0.5f);
+    CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "last request wins: peak %d = %f", peak_at(y), y[peak_at(y)]);
+    CHECK(stub::live.load() <= 1 + RETIRE_SLOTS, "models alive: %d", stub::live.load());
+    destroy(inst);
+}
+
+static void test_state_round_trip() {
+    void *a = make_instance();
+    api->set_param(a, "model_index", "1");
+    api->set_param(a, "cab_index", "1");
+    settle(a);
+    std::string state = param(a, "state");
+
+    void *b = make_instance();
+    api->set_param(b, "state", state.c_str());
+    settle(b);
+    CHECK(param(b, "model_name") == "b", "model restored: %s", param(b, "model_name").c_str());
+    CHECK(param(b, "cab_index") == "1", "cab restored: %s", param(b, "cab_index").c_str());
+    std::vector<float> ya = response(a, 30, 0.5f), yb = response(b, 30, 0.5f);
+    CHECK(fabsf(ya[35] - yb[35]) < TOL && fabsf(yb[35] - 0.125f) < TOL, "same sound: %f vs %f", ya[35], yb[35]);
+
+    /* A saved None must win over the default first cab */
+    api->set_param(a, "cab_index", "-1");
+    settle(a);
+    state = param(a, "state");
+    void *c = make_instance();
+    api->set_param(c, "state", state.c_str());
+    settle(c);
+    CHECK(param(c, "cab_index") == "-1", "None restored: %s", param(c, "cab_index").c_str());
+
+    destroy(a);
+    destroy(b);
+    destroy(c);
+}
+
+/* Destroy right after a request, with the loader still busy. */
+static void test_destroy_mid_load() {
+    void *inst = api->create_instance(g_dir.c_str(), nullptr);
+    api->set_param(inst, "model_index", "1");
+    api->set_param(inst, "cab_index", "1");
+    destroy(inst);
+}
+
+int main() {
+    make_module_dir();
+    static host_api_v1_t host;
+    memset(&host, 0, sizeof(host));
+    host.log = test_log;
+    stub::audio_thread = pthread_self();
+    stub::audio_thread_set = true;
+    api = move_audio_fx_init_v2(&host);
+
+    test_defaults_and_cab_switch();
+    test_model_switch_and_bad_model();
+    test_request_storm();
+    test_state_round_trip();
+    test_destroy_mid_load();
+
+    CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
+    CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",
+          stub::deleted_on_audio.load());
+
+    if (failures) {
+        fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    printf("ok\n");
+    return 0;
+}
