@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <algorithm>
 #include <string>
+#include <new>
 #include <atomic>
 #include <pthread.h>
 
@@ -180,6 +181,7 @@ typedef struct {
      * allocated, freed or read from disk on the audio thread. */
     NeuralAudio::NeuralModel *model;
     std::atomic<NeuralAudio::NeuralModel *> pending_model;  /* set by loader thread */
+    NeuralAudio::NeuralModelLoader *loader;  /* used only by the loader thread */
     std::atomic<NeuralAudio::NeuralModel *> retired_model[RETIRE_SLOTS];
     std::atomic<bool> loading;
     /* The loader thread is JOINABLE, never detached: destroy_instance must
@@ -450,7 +452,7 @@ static void *model_loader_thread(void *arg) {
         if (want_model) {
             snprintf(msg, sizeof(msg), "NAM: loading model %s", path);
             plugin_log(msg);
-            new_model = NeuralAudio::NeuralModel::CreateFromFile(path);
+            new_model = inst->loader->CreateFromFile(path);
             if (new_model)
                 snprintf(msg, sizeof(msg), "NAM: model loaded successfully (sample_rate=%.0f)",
                          new_model->GetSampleRate());
@@ -604,10 +606,16 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     (void)config_json;
     plugin_log("NAM: creating instance");
 
-    NeuralAudio::NeuralModel::SetDefaultMaxAudioBufferSize(FRAMES_PER_BLOCK);
-
     nam_instance_t *inst = (nam_instance_t *)calloc(1, sizeof(nam_instance_t));
     if (!inst) return nullptr;
+
+    inst->loader = new (std::nothrow) NeuralAudio::NeuralModelLoader();
+    if (!inst->loader) {
+        free(inst);
+        return nullptr;
+    }
+    inst->loader->SetDefaultMaxAudioBufferSize(FRAMES_PER_BLOCK);
+    inst->loader->SetExternalSampleRate(SAMPLE_RATE);
 
     strncpy(inst->module_dir, module_dir, MAX_PATH_LEN - 1);
     inst->model = nullptr;
@@ -672,6 +680,7 @@ static void v2_destroy_instance(void *instance) {
     free_cab(inst->pending_cab.load(std::memory_order_acquire));
     free_retired(inst);
     delete inst->model;
+    delete inst->loader;
     free_cab(inst->cab);
 
     pthread_mutex_destroy(&inst->req_lock);
@@ -982,7 +991,9 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
 
 static audio_fx_api_v2_t g_fx_api_v2;
 
-extern "C" audio_fx_api_v2_t* move_audio_fx_init_v2(const host_api_v1_t *host) {
+/* The only exported symbol: the plugin is built with -fvisibility=hidden. */
+extern "C" __attribute__((visibility("default")))
+audio_fx_api_v2_t* move_audio_fx_init_v2(const host_api_v1_t *host) {
     g_host = host;
 
     memset(&g_fx_api_v2, 0, sizeof(g_fx_api_v2));
