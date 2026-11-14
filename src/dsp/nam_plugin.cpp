@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <algorithm>
 #include <string>
 #include <new>
@@ -293,6 +294,40 @@ static bool is_cab_file(const char *name) {
             strcasecmp(dot, ".ir") == 0);
 }
 
+/* Add matching files in dir_path to the arrays, naming each "<prefix><stem>".
+ * Descends one level of subfolders, so models/a2/foo.nam lists as "a2/foo". */
+static int scan_into(const char *dir_path, const char *prefix, int depth,
+                     char names[][MAX_NAME_LEN], char paths[][MAX_PATH_LEN],
+                     int count, int max_entries, bool (*filter)(const char *)) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) return count;
+
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != nullptr && count < max_entries) {
+        if (entry->d_name[0] == '.') continue;
+
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name);
+
+        struct stat st;
+        if (depth == 0 && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            char sub_prefix[MAX_NAME_LEN];
+            snprintf(sub_prefix, sizeof(sub_prefix), "%s/", entry->d_name);
+            count = scan_into(path, sub_prefix, 1, names, paths, count, max_entries, filter);
+            continue;
+        }
+        if (!filter(entry->d_name)) continue;
+
+        char stem[MAX_NAME_LEN];
+        path_to_name(entry->d_name, stem, MAX_NAME_LEN);
+        snprintf(paths[count], MAX_PATH_LEN, "%s", path);
+        snprintf(names[count], MAX_NAME_LEN, "%s%s", prefix, stem);
+        count++;
+    }
+    closedir(dir);
+    return count;
+}
+
 /* Generic directory scanner - populates parallel name/path arrays.
  * Returns file count. */
 static int scan_directory(const char *dir_path,
@@ -300,20 +335,7 @@ static int scan_directory(const char *dir_path,
                           char paths[][MAX_PATH_LEN],
                           int max_entries,
                           bool (*filter)(const char *)) {
-    int count = 0;
-    DIR *dir = opendir(dir_path);
-    if (!dir) return 0;
-
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != nullptr && count < max_entries) {
-        if (entry->d_name[0] == '.') continue;
-        if (!filter(entry->d_name)) continue;
-
-        snprintf(paths[count], MAX_PATH_LEN, "%s/%s", dir_path, entry->d_name);
-        path_to_name(entry->d_name, names[count], MAX_NAME_LEN);
-        count++;
-    }
-    closedir(dir);
+    int count = scan_into(dir_path, "", 0, names, paths, 0, max_entries, filter);
 
     /* Sort alphabetically by name */
     for (int i = 0; i < count - 1; i++) {
@@ -545,7 +567,17 @@ static void load_model_async(nam_instance_t *inst, const char *path) {
     pthread_mutex_lock(&inst->req_lock);
     strncpy(inst->model_path, path, MAX_PATH_LEN - 1);
     inst->model_path[MAX_PATH_LEN - 1] = '\0';
-    path_to_name(path, inst->model_name, MAX_NAME_LEN);
+    /* Name it as the model list does ("a2/foo" for models/a2/foo.nam), so
+     * a saved slot restores by name. */
+    char models_dir[MAX_PATH_LEN];
+    int n = snprintf(models_dir, sizeof(models_dir), "%s/models/", inst->module_dir);
+    if (n > 0 && strncmp(path, models_dir, n) == 0) {
+        snprintf(inst->model_name, MAX_NAME_LEN, "%s", path + n);
+        char *dot = strrchr(inst->model_name, '.');
+        if (dot && !strchr(dot, '/')) *dot = '\0';
+    } else {
+        path_to_name(path, inst->model_name, MAX_NAME_LEN);
+    }
     memcpy(inst->req_path, inst->model_path, MAX_PATH_LEN);
     inst->req_pending = true;
     start_loader_unlock(inst);
@@ -558,7 +590,7 @@ static void request_cab(nam_instance_t *inst, int index) {
     pthread_mutex_lock(&inst->req_lock);
     if (index >= 0) {
         snprintf(inst->req_cab_path, MAX_PATH_LEN, "%s", inst->cab_paths[index]);
-        path_to_name(inst->cab_paths[index], inst->cab_name, MAX_NAME_LEN);
+        snprintf(inst->cab_name, MAX_NAME_LEN, "%s", inst->cab_names[index]);
     } else {
         inst->req_cab_path[0] = '\0';
         inst->cab_name[0] = '\0';

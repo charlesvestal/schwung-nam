@@ -77,6 +77,8 @@ static void make_module_dir() {
     write_file(g_dir + "/models/a.nam", "gain=1.0");
     write_file(g_dir + "/models/b.nam", "gain=0.5");
     write_file(g_dir + "/models/c-bad.nam", "not a model");
+    mkdir((g_dir + "/models/z-sub").c_str(), 0755);
+    write_file(g_dir + "/models/z-sub/q.nam", "gain=0.25");
     write_wav(g_dir + "/cabs/d0.wav", impulse(64, 0, 1.0f), 44100);   /* identity */
     write_wav(g_dir + "/cabs/d5.wav", impulse(64, 5, 0.5f), 44100);   /* 5 samples late, half */
     write_wav(g_dir + "/cabs/e48k.wav", impulse(480, 96, 1.0f), 48000);  /* 2 ms late, at 48 kHz */
@@ -314,6 +316,23 @@ static void test_smart_bypass() {
     destroy(inst);
 }
 
+/* Models one folder down list as "folder/name" and restore by that name. */
+static void test_subfolders() {
+    void *inst = make_instance();
+    std::string list = param(inst, "model_list");
+    CHECK(list.find("\"z-sub/q\"") != std::string::npos, "subfolder model listed: %s", list.c_str());
+    api->set_param(inst, "model_index", "3");
+    settle(inst);
+    CHECK(param(inst, "model_name") == "z-sub/q", "named by folder: %s", param(inst, "model_name").c_str());
+    std::string state = param(inst, "state");
+    void *b = make_instance();
+    api->set_param(b, "state", state.c_str());
+    settle(b);
+    CHECK(param(b, "model_name") == "z-sub/q", "restored by name: %s", param(b, "model_name").c_str());
+    destroy(inst);
+    destroy(b);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -339,6 +358,7 @@ int main() {
     test_resample_and_cap();
     test_quality();
     test_smart_bypass();
+    test_subfolders();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",
