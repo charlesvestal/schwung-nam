@@ -223,6 +223,12 @@ typedef struct {
     char cab_paths[MAX_CABS][MAX_PATH_LEN];
     int current_cab_index;  /* -1 = None */
 
+    /* A2 slimmable quality (1.0 = full model, lower = cheaper). The audio
+     * thread applies it when the model says that is realtime safe; otherwise
+     * it takes effect on the next model load. */
+    std::atomic<float> quality;
+    float applied_quality;
+
     /* Parameters */
     float input_level;   /* 0.0 - 1.0 knob position */
     float output_level;  /* 0.0 - 1.0 knob position */
@@ -452,6 +458,7 @@ static void *model_loader_thread(void *arg) {
         if (want_model) {
             snprintf(msg, sizeof(msg), "NAM: loading model %s", path);
             plugin_log(msg);
+            inst->loader->SetDefaultQualityScaleFactor(inst->quality.load(std::memory_order_acquire));
             new_model = inst->loader->CreateFromFile(path);
             if (new_model)
                 snprintf(msg, sizeof(msg), "NAM: model loaded successfully (sample_rate=%.0f)",
@@ -570,6 +577,7 @@ static void take_published(nam_instance_t *inst) {
         if (p) {
             if (inst->model) inst->retired_model[slot].store(inst->model, std::memory_order_release);
             inst->model = p;
+            inst->applied_quality = p->GetQualityScaleFactor();
         }
     }
     slot = free_slot(inst->retired_cab);
@@ -630,6 +638,8 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     inst->req_pending = false;
     inst->req_cab_pending = false;
     inst->current_model_index = -1;
+    inst->quality.store(1.0f);
+    inst->applied_quality = 1.0f;
 
     /* Cabinet IR defaults */
     inst->cab = nullptr;
@@ -708,6 +718,13 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
         float l = audio_inout[i * 2]     / 32768.0f;
         float r = audio_inout[i * 2 + 1] / 32768.0f;
         inst->mono_in[i] = (l + r) * 0.5f * ig;
+    }
+
+    float quality = inst->quality.load(std::memory_order_acquire);
+    if (quality != inst->applied_quality &&
+        inst->model->IsQualityChangeRealtimeSafe(quality)) {
+        inst->model->SetQualityScaleFactor(quality);
+        inst->applied_quality = quality;
     }
 
     /* Process through NAM */
@@ -835,6 +852,8 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             unload_cab(inst);
         if (nam_json_get_int(val, "cab_bypass", &i) == 0)
             inst->cab_bypass = (i != 0);
+        if (nam_json_get_float(val, "quality", &f) == 0)
+            inst->quality.store(clampf(f, 0.0f, 1.0f), std::memory_order_release);
         return;
     }
 
@@ -865,6 +884,8 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         char msg[64];
         snprintf(msg, sizeof(msg), "NAM: cab bypass %s", inst->cab_bypass ? "on" : "off");
         plugin_log(msg);
+    } else if (strcmp(key, "quality") == 0) {
+        inst->quality.store(clampf(atof(val), 0.0f, 1.0f), std::memory_order_release);
     }
 }
 
@@ -881,12 +902,16 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             "{\"input_level\":%.4f,\"output_level\":%.4f,"
             "\"model_index\":%d,\"model_name\":\"%s\","
             "\"cab_index\":%d,\"cab_name\":\"%s\","
-            "\"cab_bypass\":%d}",
+            "\"cab_bypass\":%d,\"quality\":%.2f}",
             inst->input_level, inst->output_level,
             inst->current_model_index, inst->model_name,
             inst->current_cab_index, inst->cab_name,
-            inst->cab_bypass ? 1 : 0);
+            inst->cab_bypass ? 1 : 0,
+            inst->quality.load(std::memory_order_acquire));
     }
+
+    if (strcmp(key, "quality") == 0)
+        return snprintf(buf, buf_len, "%.2f", inst->quality.load(std::memory_order_acquire));
 
     if (strcmp(key, "input_level") == 0)
         return snprintf(buf, buf_len, "%.2f", inst->input_level);
@@ -957,6 +982,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
                         "{\"key\":\"input_level\",\"label\":\"Input\"},"
                         "{\"key\":\"output_level\",\"label\":\"Output\"},"
                         "{\"key\":\"cab_bypass\",\"label\":\"Cab Bypass\"},"
+                        "{\"key\":\"quality\",\"label\":\"A2 Quality\"},"
                         "{\"level\":\"models\",\"label\":\"Choose Model\"},"
                         "{\"level\":\"cabs\",\"label\":\"Choose Cabinet\"}"
                     "]"

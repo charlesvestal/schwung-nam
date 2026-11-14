@@ -280,6 +280,20 @@ static void test_resample_and_cap() {
     destroy(inst);
 }
 
+/* A2 quality reaches the running model, and a model loaded later. */
+static void test_quality() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "quality", "0.5");
+    settle(inst);
+    CHECK(ni->model && fabsf(ni->model->quality - 0.5f) < 1e-6f, "running model at 0.5");
+    api->set_param(inst, "model_index", "1");
+    settle(inst);
+    CHECK(ni->model && fabsf(ni->model->quality - 0.5f) < 1e-6f, "new model loads at 0.5");
+    CHECK(param(inst, "quality") == "0.50", "quality reads back: %s", param(inst, "quality").c_str());
+    destroy(inst);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -303,6 +317,7 @@ int main() {
     test_state_round_trip();
     test_destroy_mid_load();
     test_resample_and_cap();
+    test_quality();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",
