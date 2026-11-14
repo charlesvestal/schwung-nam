@@ -50,6 +50,13 @@ extern "C" {
 #define MAX_PATH_LEN 512
 #define FRAMES_PER_BLOCK 128
 #define MAX_IR_LEN 8192
+#define SAMPLE_RATE 44100
+/* A file is read up to MAX_IR_LEN samples at SAMPLE_RATE, so up to this
+ * many at its own rate (enough for 176.4 kHz). */
+#define MAX_IR_FILE_LEN (MAX_IR_LEN * 4)
+/* An IR longer than MAX_IR_LEN is faded out over its last this-many taps
+ * instead of cut off mid-tail. */
+#define IR_FADE_TAPS 256
 
 /* Freed models and cabs wait in this many slots for the loader thread to
  * free them. Between two of its sweeps the audio thread can retire at most
@@ -66,9 +73,10 @@ static void plugin_log(const char *msg) {
 /* WAV reader - minimal parser for cab IR files                              */
 /* ======================================================================== */
 
-/* Read a mono float IR from a WAV file. Supports PCM16 and float32.
- * Returns number of samples read, or 0 on failure. */
-static int load_wav_ir(const char *path, float *out, int max_samples) {
+/* Read a mono float IR from a WAV file: PCM 16/24/32 or float 32/64, first
+ * channel. Returns number of samples read, or 0 on failure; *rate_out is
+ * the file's sample rate. */
+static int load_wav_ir(const char *path, float *out, int max_samples, int *rate_out) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
 
@@ -113,6 +121,9 @@ static int load_wav_ir(const char *path, float *out, int max_samples) {
     if (!found_fmt || !found_data) { fclose(f); return 0; }
     /* Accept PCM (1) or IEEE float (3) */
     if (audio_format != 1 && audio_format != 3) { fclose(f); return 0; }
+    /* A malformed header would divide by zero below */
+    if (bits_per_sample < 8 || num_channels == 0 || sample_rate == 0) { fclose(f); return 0; }
+    *rate_out = (int)sample_rate;
 
     int bytes_per_sample = bits_per_sample / 8;
     int total_samples = data_size / (bytes_per_sample * num_channels);
@@ -332,6 +343,37 @@ static void scan_cabs(nam_instance_t *inst) {
     plugin_log(msg);
 }
 
+/* Resample an IR to SAMPLE_RATE with a Blackman-windowed sinc, low-passed
+ * at the lower of the two Nyquists. An IR recorded at 48 kHz and played at
+ * 44.1 kHz would otherwise be 9% too long and every resonance 9% too low.
+ * Loader thread only. Returns the new length, or 0 on allocation failure. */
+static int resample_ir(const float *in, int in_len, int in_rate, float **out) {
+    const int half = 16;  /* taps each side */
+    const double ratio = (double)SAMPLE_RATE / in_rate;
+    const double cutoff = ratio < 1.0 ? ratio : 1.0;
+    int out_len = (int)ceil(in_len * ratio);
+    float *res = (float *)calloc(out_len, sizeof(float));
+    if (!res) return 0;
+
+    for (int j = 0; j < out_len; j++) {
+        double t = j / ratio;  /* position in input samples */
+        int k0 = (int)floor(t) - half + 1;
+        double sum = 0.0;
+        for (int k = k0; k < k0 + 2 * half; k++) {
+            if (k < 0 || k >= in_len) continue;
+            double x = t - k;
+            double w = 0.42 + 0.5 * cos(M_PI * x / half) + 0.08 * cos(2 * M_PI * x / half);
+            double s = fabs(x) < 1e-9 ? 1.0 : sin(M_PI * cutoff * x) / (M_PI * cutoff * x);
+            sum += in[k] * cutoff * s * w;
+        }
+        /* Output samples are 1/ratio as dense: scale so the IR's gain (its
+         * sum, the response at DC) stays what it was. */
+        res[j] = (float)(sum / ratio);
+    }
+    *out = res;
+    return out_len;
+}
+
 /* "No cabinet", as a value pending_cab can carry. Never freed. */
 static cab_conv_t g_cab_none;
 #define CAB_NONE (&g_cab_none)
@@ -343,17 +385,32 @@ static void free_cab(cab_conv_t *c) {
 /* Read a cab IR and build its convolver. Loader thread only: file I/O,
  * allocation and FFTs. Returns nullptr on failure. */
 static cab_conv_t *build_cab(const char *path) {
-    float *ir = (float *)calloc(MAX_IR_LEN, sizeof(float));
+    float *ir = (float *)calloc(MAX_IR_FILE_LEN, sizeof(float));
     if (!ir) return nullptr;
 
-    int ir_len = load_wav_ir(path, ir, MAX_IR_LEN);
+    int rate = SAMPLE_RATE;
+    int file_len = load_wav_ir(path, ir, MAX_IR_FILE_LEN, &rate);
+    int ir_len = file_len;
+    if (ir_len > 0 && rate != SAMPLE_RATE) {
+        float *resampled = nullptr;
+        ir_len = resample_ir(ir, file_len, rate, &resampled);
+        free(ir);
+        ir = resampled;
+    }
+    if (ir_len > MAX_IR_LEN) {
+        ir_len = MAX_IR_LEN;
+        for (int k = 0; k < IR_FADE_TAPS; k++) {
+            float g = 0.5f * (1.0f + cosf((float)M_PI * (k + 1) / IR_FADE_TAPS));
+            ir[ir_len - IR_FADE_TAPS + k] *= g;
+        }
+    }
     cab_conv_t *conv = ir_len > 0 ? cab_conv_create(ir, ir_len) : nullptr;
     free(ir);
 
-    char msg[MAX_PATH_LEN + 64];
+    char msg[MAX_PATH_LEN + 96];
     if (conv)
-        snprintf(msg, sizeof(msg), "NAM: built cab IR %s (%d samples, %d partitions)",
-                 path, ir_len, conv->parts);
+        snprintf(msg, sizeof(msg), "NAM: built cab IR %s (%d taps at %d Hz, file %d Hz, %d partitions)",
+                 path, ir_len, SAMPLE_RATE, rate, conv->parts);
     else
         snprintf(msg, sizeof(msg), "NAM: failed to load cab IR %s", path);
     plugin_log(msg);

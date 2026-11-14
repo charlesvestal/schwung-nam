@@ -79,6 +79,8 @@ static void make_module_dir() {
     write_file(g_dir + "/models/c-bad.nam", "not a model");
     write_wav(g_dir + "/cabs/d0.wav", impulse(64, 0, 1.0f), 44100);   /* identity */
     write_wav(g_dir + "/cabs/d5.wav", impulse(64, 5, 0.5f), 44100);   /* 5 samples late, half */
+    write_wav(g_dir + "/cabs/e48k.wav", impulse(480, 96, 1.0f), 48000);  /* 2 ms late, at 48 kHz */
+    write_wav(g_dir + "/cabs/f-long.wav", impulse(10000, 0, 1.0f), 44100); /* over MAX_IR_LEN */
 }
 
 static audio_fx_api_v2_t *api;
@@ -258,6 +260,26 @@ static void test_state_round_trip() {
     destroy(c);
 }
 
+/* A 48 kHz IR is resampled: its 2 ms delay stays 2 ms (88 samples at
+ * 44.1 kHz, not 96), and an IR over MAX_IR_LEN is cut to it. */
+static void test_resample_and_cap() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "cab_index", "2");
+    settle(inst);
+    std::vector<float> y = response(inst, 0, 0.5f);
+    double sum = 0;
+    for (float v : y) sum += v;
+    CHECK(peak_at(y) == 88, "48 kHz IR: peak at %d", peak_at(y));
+    CHECK(fabs(sum - 0.5) < 0.005, "48 kHz IR keeps its gain: sum %f, want 0.5", sum);
+
+    api->set_param(inst, "cab_index", "3");
+    settle(inst);
+    CHECK(ni->cab && ni->cab->parts == MAX_IR_LEN / CAB_BLOCK, "long IR capped: %d partitions",
+          ni->cab ? ni->cab->parts : -1);
+    destroy(inst);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -280,6 +302,7 @@ int main() {
     test_request_storm();
     test_state_round_trip();
     test_destroy_mid_load();
+    test_resample_and_cap();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",
