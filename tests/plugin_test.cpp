@@ -294,6 +294,26 @@ static void test_quality() {
     destroy(inst);
 }
 
+/* After ~1 s of silence the model and cab are skipped; the first sound
+ * wakes them, and a load that lands meanwhile is still taken. */
+static void test_smart_bypass() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    for (int i = 0; i < SILENT_BLOCKS_TO_BYPASS + 10; i++) run_block(inst, -1, 0.0f);
+    CHECK(ni->silent_blocks == SILENT_BLOCKS_TO_BYPASS, "bypassing after silence");
+    api->set_param(inst, "cab_index", "1");
+    settle(inst);   /* silent blocks: still bypassed, but the cab is taken */
+    std::vector<float> y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "wakes with the new cab: peak %d = %f",
+          peak_at(y), y[peak_at(y)]);
+    CHECK(ni->silent_blocks == 0, "sound resets the count");
+
+    api->set_param(inst, "smart_bypass", "0");
+    for (int i = 0; i < SILENT_BLOCKS_TO_BYPASS + 10; i++) run_block(inst, -1, 0.0f);
+    CHECK(ni->silent_blocks == 0, "off: never bypasses");
+    destroy(inst);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -318,6 +338,7 @@ int main() {
     test_destroy_mid_load();
     test_resample_and_cap();
     test_quality();
+    test_smart_bypass();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",

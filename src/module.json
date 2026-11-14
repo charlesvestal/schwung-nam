@@ -29,6 +29,11 @@
               "label": "A2 Quality"
             },
             {
+              "key": "smart_bypass",
+              "short_name": "SmartByp",
+              "label": "Smart Bypass"
+            },
+            {
               "level": "models",
               "label": "Choose Model"
             },
@@ -96,6 +101,15 @@
         "max": 1.0,
         "default": 1.0,
         "step": 0.05
+      },
+      {
+        "key": "smart_bypass",
+        "name": "Smart Bypass",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 1,
+        "step": 1
       }
     ]
   },

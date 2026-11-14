@@ -64,6 +64,13 @@ extern "C" {
  * two of each, so two slots mean a swap never has to wait for one. */
 #define RETIRE_SLOTS 2
 
+/* Smart bypass: after this many consecutive silent input blocks (~1 s, longer
+ * than any model's receptive field and the longest cab IR) skip the model and
+ * the cab entirely. Their state has been fed silence by then, so waking up
+ * does not replay stale audio. */
+#define SILENCE_THRESHOLD 1.0e-4f   /* ~ -80 dBFS */
+#define SILENT_BLOCKS_TO_BYPASS 345
+
 static const host_api_v1_t *g_host = nullptr;
 
 static void plugin_log(const char *msg) {
@@ -228,6 +235,9 @@ typedef struct {
      * it takes effect on the next model load. */
     std::atomic<float> quality;
     float applied_quality;
+
+    bool smart_bypass;
+    int silent_blocks;
 
     /* Parameters */
     float input_level;   /* 0.0 - 1.0 knob position */
@@ -638,6 +648,8 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     inst->req_pending = false;
     inst->req_cab_pending = false;
     inst->current_model_index = -1;
+    inst->smart_bypass = true;
+    inst->silent_blocks = 0;
     inst->quality.store(1.0f);
     inst->applied_quality = 1.0f;
 
@@ -714,10 +726,24 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
 
     /* Deinterleave stereo int16 -> mono float */
     float ig = inst->input_gain;
+    float peak = 0.0f;
     for (int i = 0; i < n; i++) {
         float l = audio_inout[i * 2]     / 32768.0f;
         float r = audio_inout[i * 2 + 1] / 32768.0f;
-        inst->mono_in[i] = (l + r) * 0.5f * ig;
+        float m = (l + r) * 0.5f;
+        peak = fmaxf(peak, fabsf(m));
+        inst->mono_in[i] = m * ig;
+    }
+
+    /* Smart bypass: after a stretch of silence, output silence without
+     * running the model or the cab. */
+    if (peak > SILENCE_THRESHOLD || !inst->smart_bypass) {
+        inst->silent_blocks = 0;
+    } else if (inst->silent_blocks < SILENT_BLOCKS_TO_BYPASS) {
+        inst->silent_blocks++;
+    } else {
+        memset(audio_inout, 0, (size_t)n * 2 * sizeof(int16_t));
+        return;
     }
 
     float quality = inst->quality.load(std::memory_order_acquire);
@@ -854,6 +880,8 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             inst->cab_bypass = (i != 0);
         if (nam_json_get_float(val, "quality", &f) == 0)
             inst->quality.store(clampf(f, 0.0f, 1.0f), std::memory_order_release);
+        if (nam_json_get_int(val, "smart_bypass", &i) == 0)
+            inst->smart_bypass = (i != 0);
         return;
     }
 
@@ -886,6 +914,8 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         plugin_log(msg);
     } else if (strcmp(key, "quality") == 0) {
         inst->quality.store(clampf(atof(val), 0.0f, 1.0f), std::memory_order_release);
+    } else if (strcmp(key, "smart_bypass") == 0) {
+        inst->smart_bypass = (atoi(val) != 0);
     }
 }
 
@@ -902,13 +932,17 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             "{\"input_level\":%.4f,\"output_level\":%.4f,"
             "\"model_index\":%d,\"model_name\":\"%s\","
             "\"cab_index\":%d,\"cab_name\":\"%s\","
-            "\"cab_bypass\":%d,\"quality\":%.2f}",
+            "\"cab_bypass\":%d,\"quality\":%.2f,\"smart_bypass\":%d}",
             inst->input_level, inst->output_level,
             inst->current_model_index, inst->model_name,
             inst->current_cab_index, inst->cab_name,
             inst->cab_bypass ? 1 : 0,
-            inst->quality.load(std::memory_order_acquire));
+            inst->quality.load(std::memory_order_acquire),
+            inst->smart_bypass ? 1 : 0);
     }
+
+    if (strcmp(key, "smart_bypass") == 0)
+        return snprintf(buf, buf_len, "%d", inst->smart_bypass ? 1 : 0);
 
     if (strcmp(key, "quality") == 0)
         return snprintf(buf, buf_len, "%.2f", inst->quality.load(std::memory_order_acquire));
@@ -983,6 +1017,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
                         "{\"key\":\"output_level\",\"label\":\"Output\"},"
                         "{\"key\":\"cab_bypass\",\"label\":\"Cab Bypass\"},"
                         "{\"key\":\"quality\",\"label\":\"A2 Quality\"},"
+                        "{\"key\":\"smart_bypass\",\"label\":\"Smart Bypass\"},"
                         "{\"level\":\"models\",\"label\":\"Choose Model\"},"
                         "{\"level\":\"cabs\",\"label\":\"Choose Cabinet\"}"
                     "]"
