@@ -33,6 +33,10 @@
 #include <new>
 #include <atomic>
 #include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <errno.h>
+#include <sys/sysinfo.h>
 
 /* NeuralAudio */
 #include "NeuralAudio/NeuralModel.h"
@@ -71,6 +75,10 @@ extern "C" {
  * does not replay stale audio. */
 #define SILENCE_THRESHOLD 1.0e-4f   /* ~ -80 dBFS */
 #define SILENT_BLOCKS_TO_BYPASS 345
+
+/* The model runs on a worker thread at this SCHED_FIFO priority, below
+ * Move's audio threads (70), on a core other than Move's audio thread. */
+#define WORKER_PRIORITY 65
 
 static const host_api_v1_t *g_host = nullptr;
 
@@ -222,7 +230,7 @@ typedef struct {
     cab_conv_t *cab;     /* convolver, nullptr = no cabinet ("None") */
     std::atomic<cab_conv_t *> pending_cab;
     std::atomic<cab_conv_t *> retired_cab[RETIRE_SLOTS];
-    bool cab_bypass;     /* true = skip convolution */
+    std::atomic<bool> cab_bypass;  /* true = skip convolution; read by the worker */
     char cab_name[MAX_NAME_LEN];
 
     /* Scanned cab files */
@@ -249,6 +257,34 @@ typedef struct {
     /* Audio buffers (avoid per-block allocation) */
     float mono_in[FRAMES_PER_BLOCK];
     float mono_out[FRAMES_PER_BLOCK];
+
+    /* Worker thread. The audio thread hands it one block at a time, only
+     * when it is idle (done == submitted), and outputs the block it finished
+     * last time: one block of latency, and the audio thread never waits.
+     * work_in/work_frames belong to the worker from submit until done;
+     * work_out belongs to the audio thread whenever done == submitted.
+     * The model, the cab and their hand-over slots belong to whichever
+     * thread runs process_mono; modes switch only while the worker is idle. */
+    std::atomic<bool> threaded;      /* param: run the model on the worker */
+    bool running_threaded;           /* audio thread: current mode */
+    bool worker_started;
+    std::atomic<bool> worker_stop;
+    pthread_t worker;
+    sem_t work_sem;
+    std::atomic<uint32_t> submitted;
+    std::atomic<uint32_t> done;
+    bool have_output;                /* work_out holds a block to play */
+    int work_frames;
+    float work_in[FRAMES_PER_BLOCK];
+    float work_out[FRAMES_PER_BLOCK];
+    std::atomic<int> audio_cpu;      /* core the audio thread last ran on */
+    uint32_t blocks;                 /* audio thread: blocks seen */
+    int nprocs;
+    std::atomic<uint32_t> misses;    /* blocks the worker didn't finish in time */
+
+    /* Set by the loader once a model is published, so the audio thread knows
+     * there is something to run without reading model, which the worker owns. */
+    std::atomic<bool> has_model;
 
 } nam_instance_t;
 
@@ -516,6 +552,7 @@ static void *model_loader_thread(void *arg) {
                 drop_model = new_model;   /* superseded */
             else
                 drop_model = inst->pending_model.exchange(new_model, std::memory_order_acq_rel);
+            inst->has_model.store(true, std::memory_order_release);
         }
         if (new_cab) {
             if (inst->req_cab_pending)
@@ -651,6 +688,8 @@ typedef struct audio_fx_api_v2 {
 
 typedef audio_fx_api_v2_t* (*audio_fx_init_v2_fn)(const host_api_v1_t *host);
 
+static void *worker_thread(void *arg);
+
 /* --- create_instance --- */
 static void* v2_create_instance(const char *module_dir, const char *config_json) {
     (void)config_json;
@@ -682,6 +721,25 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     inst->current_model_index = -1;
     inst->smart_bypass = true;
     inst->silent_blocks = 0;
+
+    /* Worker thread; without it, process on the audio thread as before */
+    inst->threaded.store(true);
+    inst->worker_stop.store(false);
+    inst->submitted.store(0);
+    inst->done.store(0);
+    inst->misses.store(0);
+    inst->audio_cpu.store(-1);
+    inst->nprocs = get_nprocs();
+    if (sem_init(&inst->work_sem, 0, 0) == 0) {
+        if (pthread_create(&inst->worker, nullptr, worker_thread, inst) == 0) {
+            inst->worker_started = true;
+        } else {
+            sem_destroy(&inst->work_sem);
+            plugin_log("NAM: failed to start worker thread, processing inline");
+        }
+    }
+    inst->running_threaded = inst->worker_started;
+    inst->has_model.store(false);
     inst->quality.store(1.0f);
     inst->applied_quality = 1.0f;
 
@@ -729,6 +787,15 @@ static void v2_destroy_instance(void *instance) {
         inst->loader_joinable = false;
     }
 
+    /* Same for the worker, which also uses the model and the cab */
+    if (inst->worker_started) {
+        inst->worker_stop.store(true, std::memory_order_release);
+        sem_post(&inst->work_sem);
+        pthread_join(inst->worker, nullptr);
+        sem_destroy(&inst->work_sem);
+        inst->worker_started = false;
+    }
+
     /* Models and cabs in every hand-over slot */
     delete inst->pending_model.load(std::memory_order_acquire);
     free_cab(inst->pending_cab.load(std::memory_order_acquire));
@@ -743,16 +810,82 @@ static void v2_destroy_instance(void *instance) {
     plugin_log("NAM: instance destroyed");
 }
 
+/* Run the model and cab over one mono block. Called by whichever thread
+ * owns them at the time: the worker, or the audio thread when not threaded.
+ * Takes a newly loaded model or cab first. */
+static void process_mono(nam_instance_t *inst, const float *in, float *out, int n) {
+    take_published(inst);
+
+    if (!inst->model) {
+        memcpy(out, in, (size_t)n * sizeof(float));
+        return;
+    }
+
+    float quality = inst->quality.load(std::memory_order_acquire);
+    if (quality != inst->applied_quality &&
+        inst->model->IsQualityChangeRealtimeSafe(quality)) {
+        inst->model->SetQualityScaleFactor(quality);
+        inst->applied_quality = quality;
+    }
+
+    /* NeuralAudio takes a non-const input pointer but does not write it */
+    inst->model->Process(const_cast<float *>(in), out, (size_t)n);
+
+    /* The convolver works in whole CAB_BLOCK blocks - the host's block size. */
+    if (!inst->cab_bypass && inst->cab && n == CAB_BLOCK)
+        cab_conv_process(inst->cab, out);
+}
+
+/* Keep the worker off the core the audio thread runs on. */
+static void pin_away_from(nam_instance_t *inst, int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < inst->nprocs; i++)
+        if (i != cpu) CPU_SET(i, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+static void *worker_thread(void *arg) {
+    nam_instance_t *inst = (nam_instance_t *)arg;
+
+    struct sched_param sp;
+    sp.sched_priority = WORKER_PRIORITY;
+    int err = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "NAM: worker thread at %s",
+             err == 0 ? "SCHED_FIFO 65" : "normal priority (no SCHED_FIFO)");
+    plugin_log(msg);
+
+    int pinned_away = -1;
+    for (;;) {
+        while (sem_wait(&inst->work_sem) != 0 && errno == EINTR) {}
+        if (inst->worker_stop.load(std::memory_order_acquire)) break;
+
+        int cpu = inst->audio_cpu.load(std::memory_order_relaxed);
+        if (cpu >= 0 && cpu != pinned_away) {
+            pin_away_from(inst, cpu);
+            pinned_away = cpu;
+        }
+
+        uint32_t seq = inst->submitted.load(std::memory_order_acquire);
+        process_mono(inst, inst->work_in, inst->work_out, inst->work_frames);
+        inst->done.store(seq, std::memory_order_release);
+    }
+    return nullptr;
+}
+
 /* --- process_block --- */
 static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
     nam_instance_t *inst = (nam_instance_t *)instance;
     if (!inst) return;
 
-    /* Newly loaded model or cab (lock-free; the old ones are retired) */
-    take_published(inst);
+    /* About once a second, note which core the audio thread is on, so the
+     * worker can stay off it. */
+    if ((inst->blocks++ & 0x1ff) == 0)
+        inst->audio_cpu.store(sched_getcpu(), std::memory_order_relaxed);
 
-    /* No model loaded - pass through */
-    if (!inst->model) return;
+    /* No model loaded yet - pass through untouched */
+    if (!inst->has_model.load(std::memory_order_acquire)) return;
 
     int n = (frames > FRAMES_PER_BLOCK) ? FRAMES_PER_BLOCK : frames;
 
@@ -767,37 +900,63 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
         inst->mono_in[i] = m * ig;
     }
 
+    /* The worker is idle when it has finished everything handed to it.
+     * Only then may this thread touch work_in/work_out, the model or the
+     * cab. */
+    uint32_t sub = inst->submitted.load(std::memory_order_relaxed);
+    bool idle = !inst->worker_started ||
+                inst->done.load(std::memory_order_acquire) == sub;
+
     /* Smart bypass: after a stretch of silence, output silence without
-     * running the model or the cab. */
+     * running the model or the cab (but still take newly loaded ones). */
     if (peak > SILENCE_THRESHOLD || !inst->smart_bypass) {
         inst->silent_blocks = 0;
     } else if (inst->silent_blocks < SILENT_BLOCKS_TO_BYPASS) {
         inst->silent_blocks++;
     } else {
+        if (idle) take_published(inst);
+        inst->have_output = false;
         memset(audio_inout, 0, (size_t)n * 2 * sizeof(int16_t));
         return;
     }
 
-    float quality = inst->quality.load(std::memory_order_acquire);
-    if (quality != inst->applied_quality &&
-        inst->model->IsQualityChangeRealtimeSafe(quality)) {
-        inst->model->SetQualityScaleFactor(quality);
-        inst->applied_quality = quality;
+    /* Switch modes only while the worker is idle, so the model never has
+     * two users. */
+    bool want = inst->threaded.load(std::memory_order_relaxed) && inst->worker_started;
+    if (want != inst->running_threaded && idle) {
+        inst->running_threaded = want;
+        inst->have_output = false;
     }
 
-    /* Process through NAM */
-    inst->model->Process(inst->mono_in, inst->mono_out, (size_t)n);
-
-    /* Apply cab IR convolution (if loaded and not bypassed). The
-     * convolver works in whole CAB_BLOCK blocks - the host's block size. */
-    if (!inst->cab_bypass && inst->cab && n == CAB_BLOCK) {
-        cab_conv_process(inst->cab, inst->mono_out);
+    const float *result = nullptr;
+    int result_frames = 0;
+    if (!inst->running_threaded) {
+        if (idle) {
+            process_mono(inst, inst->mono_in, inst->mono_out, n);
+            result = inst->mono_out;
+            result_frames = n;
+        }
+    } else if (idle) {
+        /* Play what the worker finished last block, then hand it this one */
+        if (inst->have_output) {
+            memcpy(inst->mono_out, inst->work_out, (size_t)inst->work_frames * sizeof(float));
+            result = inst->mono_out;
+            result_frames = inst->work_frames;
+        }
+        memcpy(inst->work_in, inst->mono_in, (size_t)n * sizeof(float));
+        inst->work_frames = n;
+        inst->submitted.store(sub + 1, std::memory_order_release);
+        sem_post(&inst->work_sem);
+        inst->have_output = true;
+    } else {
+        /* The worker missed its block: play silence and drop this input */
+        inst->misses.fetch_add(1, std::memory_order_relaxed);
     }
 
-    /* Convert back to stereo int16 */
+    /* Convert back to stereo int16; silence where there is no result */
     float og = inst->output_gain;
     for (int i = 0; i < n; i++) {
-        float s = clampf(inst->mono_out[i] * og, -1.0f, 1.0f);
+        float s = i < result_frames ? clampf(result[i] * og, -1.0f, 1.0f) : 0.0f;
         int16_t sample = (int16_t)(s * 32767.0f);
         audio_inout[i * 2]     = sample;
         audio_inout[i * 2 + 1] = sample;
@@ -914,6 +1073,8 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             inst->quality.store(clampf(f, 0.0f, 1.0f), std::memory_order_release);
         if (nam_json_get_int(val, "smart_bypass", &i) == 0)
             inst->smart_bypass = (i != 0);
+        if (nam_json_get_int(val, "threaded", &i) == 0)
+            inst->threaded.store(i != 0, std::memory_order_relaxed);
         return;
     }
 
@@ -948,6 +1109,8 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         inst->quality.store(clampf(atof(val), 0.0f, 1.0f), std::memory_order_release);
     } else if (strcmp(key, "smart_bypass") == 0) {
         inst->smart_bypass = (atoi(val) != 0);
+    } else if (strcmp(key, "threaded") == 0) {
+        inst->threaded.store(atoi(val) != 0, std::memory_order_relaxed);
     }
 }
 
@@ -964,14 +1127,20 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             "{\"input_level\":%.4f,\"output_level\":%.4f,"
             "\"model_index\":%d,\"model_name\":\"%s\","
             "\"cab_index\":%d,\"cab_name\":\"%s\","
-            "\"cab_bypass\":%d,\"quality\":%.2f,\"smart_bypass\":%d}",
+            "\"cab_bypass\":%d,\"quality\":%.2f,\"smart_bypass\":%d,\"threaded\":%d}",
             inst->input_level, inst->output_level,
             inst->current_model_index, inst->model_name,
             inst->current_cab_index, inst->cab_name,
             inst->cab_bypass ? 1 : 0,
             inst->quality.load(std::memory_order_acquire),
-            inst->smart_bypass ? 1 : 0);
+            inst->smart_bypass ? 1 : 0,
+            inst->threaded.load(std::memory_order_relaxed) ? 1 : 0);
     }
+
+    if (strcmp(key, "threaded") == 0)
+        return snprintf(buf, buf_len, "%d", inst->threaded.load(std::memory_order_relaxed) ? 1 : 0);
+    if (strcmp(key, "worker_misses") == 0)
+        return snprintf(buf, buf_len, "%u", inst->misses.load(std::memory_order_relaxed));
 
     if (strcmp(key, "smart_bypass") == 0)
         return snprintf(buf, buf_len, "%d", inst->smart_bypass ? 1 : 0);
@@ -1050,6 +1219,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
                         "{\"key\":\"cab_bypass\",\"label\":\"Cab Bypass\"},"
                         "{\"key\":\"quality\",\"label\":\"A2 Quality\"},"
                         "{\"key\":\"smart_bypass\",\"label\":\"Smart Bypass\"},"
+                        "{\"key\":\"threaded\",\"label\":\"Threaded\"},"
                         "{\"level\":\"models\",\"label\":\"Choose Model\"},"
                         "{\"level\":\"cabs\",\"label\":\"Choose Cabinet\"}"
                     "]"

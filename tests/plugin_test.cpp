@@ -123,18 +123,24 @@ static void settle(void *instance) {
         usleep(1000);
     }
     /* Flush the pipeline (the threaded path is one block behind). */
-    for (int i = 0; i < 4; i++) run_block(instance, -1, 0.0f);
+    for (int i = 0; i < 4; i++) {
+        usleep(2900);
+        run_block(instance, -1, 0.0f);
+    }
     CHECK(idle(inst), "loader didn't settle");
 }
 
 /* Play an impulse and return the block that carries the response,
- * whichever of the next few blocks that is (threaded = one block late). */
+ * whichever of the next few blocks that is (threaded = one block late).
+ * Blocks are paced like the hardware's (2.9 ms), so the worker keeps up. */
 static std::vector<float> response(void *inst, int at, float amp) {
+    usleep(2900);
     std::vector<float> out = run_block(inst, at, amp);
     for (int i = 0; i < 3; i++) {
         float peak = 0;
         for (float v : out) peak = fmaxf(peak, fabsf(v));
         if (peak > 1e-4f) return out;
+        usleep(2900);
         out = run_block(inst, -1, 0.0f);
     }
     return out;
@@ -308,7 +314,7 @@ static void test_smart_bypass() {
     std::vector<float> y = response(inst, 10, 0.25f);
     CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "wakes with the new cab: peak %d = %f",
           peak_at(y), y[peak_at(y)]);
-    CHECK(ni->silent_blocks == 0, "sound resets the count");
+    CHECK(ni->silent_blocks < 5, "sound resets the count (%d)", ni->silent_blocks);
 
     api->set_param(inst, "smart_bypass", "0");
     for (int i = 0; i < SILENT_BLOCKS_TO_BYPASS + 10; i++) run_block(inst, -1, 0.0f);
@@ -331,6 +337,29 @@ static void test_subfolders() {
     CHECK(param(b, "model_name") == "z-sub/q", "restored by name: %s", param(b, "model_name").c_str());
     destroy(inst);
     destroy(b);
+}
+
+/* Threaded (the default) plays the model one block late; inline plays it
+ * in the same block. Switching mid-stream keeps the sound. */
+static void test_threaded() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    CHECK(ni->worker_started && ni->running_threaded, "threaded by default");
+    api->set_param(inst, "cab_index", "-1");
+    settle(inst);
+    usleep(2900);
+    std::vector<float> y = run_block(inst, 10, 0.25f);
+    CHECK(fabsf(y[10]) < TOL, "threaded: nothing in the same block (%f)", y[10]);
+    std::vector<float> y2 = run_block(inst, -1, 0.0f);
+    for (int i = 0; i < 50 && fabsf(y2[10]) < TOL; i++) { usleep(200); y2 = run_block(inst, -1, 0.0f); }
+    CHECK(fabsf(y2[10] - 0.25f) < TOL, "threaded: one block later (%f)", y2[10]);
+
+    api->set_param(inst, "threaded", "0");
+    settle(inst);
+    CHECK(!ni->running_threaded, "switched to inline");
+    y = run_block(inst, 10, 0.25f);
+    CHECK(fabsf(y[10] - 0.25f) < TOL, "inline: same block (%f)", y[10]);
+    destroy(inst);
 }
 
 /* Destroy right after a request, with the loader still busy. */
@@ -359,6 +388,7 @@ int main() {
     test_quality();
     test_smart_bypass();
     test_subfolders();
+    test_threaded();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",

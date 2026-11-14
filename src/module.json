@@ -34,6 +34,11 @@
               "label": "Smart Bypass"
             },
             {
+              "key": "threaded",
+              "short_name": "Thread",
+              "label": "Threaded"
+            },
+            {
               "level": "models",
               "label": "Choose Model"
             },
@@ -105,6 +110,15 @@
       {
         "key": "smart_bypass",
         "name": "Smart Bypass",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 1,
+        "step": 1
+      },
+      {
+        "key": "threaded",
+        "name": "Threaded",
         "type": "int",
         "min": 0,
         "max": 1,
