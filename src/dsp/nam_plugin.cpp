@@ -51,6 +51,11 @@ extern "C" {
 #define FRAMES_PER_BLOCK 128
 #define MAX_IR_LEN 8192
 
+/* Freed models and cabs wait in this many slots for the loader thread to
+ * free them. Between two of its sweeps the audio thread can retire at most
+ * two of each, so two slots mean a swap never has to wait for one. */
+#define RETIRE_SLOTS 2
+
 static const host_api_v1_t *g_host = nullptr;
 
 static void plugin_log(const char *msg) {
@@ -159,9 +164,12 @@ static int load_wav_ir(const char *path, float *out, int max_samples) {
 typedef struct {
     char module_dir[MAX_PATH_LEN];
 
-    /* Model */
+    /* Model. The audio thread swaps pending_model in and parks the old one
+     * in a retired slot; the loader thread (or destroy) frees it. Nothing is
+     * allocated, freed or read from disk on the audio thread. */
     NeuralAudio::NeuralModel *model;
     std::atomic<NeuralAudio::NeuralModel *> pending_model;  /* set by loader thread */
+    std::atomic<NeuralAudio::NeuralModel *> retired_model[RETIRE_SLOTS];
     std::atomic<bool> loading;
     /* The loader thread is JOINABLE, never detached: destroy_instance must
      * know it has left this library's code before the host dlclose()s it.
@@ -172,12 +180,15 @@ typedef struct {
     char model_path[MAX_PATH_LEN];
     char model_name[MAX_NAME_LEN];
 
-    /* Latest requested model path, guarded by req_lock. A request made
-     * while a load is in flight is queued here rather than dropped, so a
-     * state restore arriving during the initial default load still wins. */
+    /* Latest requested model and cab paths, guarded by req_lock. A request
+     * made while a load is in flight is queued here rather than dropped, so
+     * a state restore arriving during the initial default load still wins.
+     * An empty req_cab_path is "None". */
     pthread_mutex_t req_lock;
     char req_path[MAX_PATH_LEN];
     bool req_pending;
+    char req_cab_path[MAX_PATH_LEN];
+    bool req_cab_pending;
 
     /* Scanned model files */
     int model_count;
@@ -185,8 +196,11 @@ typedef struct {
     char model_paths[MAX_MODELS][MAX_PATH_LEN];
     int current_model_index;
 
-    /* Cabinet IR */
+    /* Cabinet IR, built by the loader thread and handed over like the
+     * model. pending_cab == CAB_NONE asks the audio thread to drop it. */
     cab_conv_t *cab;     /* convolver, nullptr = no cabinet ("None") */
+    std::atomic<cab_conv_t *> pending_cab;
+    std::atomic<cab_conv_t *> retired_cab[RETIRE_SLOTS];
     bool cab_bypass;     /* true = skip convolution */
     char cab_name[MAX_NAME_LEN];
 
@@ -318,105 +332,112 @@ static void scan_cabs(nam_instance_t *inst) {
     plugin_log(msg);
 }
 
-/* Load a cab IR from file, replacing any previously loaded IR */
-static void load_cab(nam_instance_t *inst, int index) {
-    if (index < 0 || index >= inst->cab_count) return;
+/* "No cabinet", as a value pending_cab can carry. Never freed. */
+static cab_conv_t g_cab_none;
+#define CAB_NONE (&g_cab_none)
 
+static void free_cab(cab_conv_t *c) {
+    if (c && c != CAB_NONE) cab_conv_free(c);
+}
+
+/* Read a cab IR and build its convolver. Loader thread only: file I/O,
+ * allocation and FFTs. Returns nullptr on failure. */
+static cab_conv_t *build_cab(const char *path) {
     float *ir = (float *)calloc(MAX_IR_LEN, sizeof(float));
-    if (!ir) return;
+    if (!ir) return nullptr;
 
-    int ir_len = load_wav_ir(inst->cab_paths[index], ir, MAX_IR_LEN);
+    int ir_len = load_wav_ir(path, ir, MAX_IR_LEN);
     cab_conv_t *conv = ir_len > 0 ? cab_conv_create(ir, ir_len) : nullptr;
     free(ir);
-    if (!conv) {
-        char msg[MAX_PATH_LEN + 64];
-        snprintf(msg, sizeof(msg), "NAM: failed to load cab IR %s", inst->cab_paths[index]);
-        plugin_log(msg);
-        return;
-    }
-
-    /* Replace old convolver */
-    cab_conv_t *old = inst->cab;
-    inst->cab = conv;
-    inst->current_cab_index = index;
-    path_to_name(inst->cab_paths[index], inst->cab_name, MAX_NAME_LEN);
-    cab_conv_free(old);
 
     char msg[MAX_PATH_LEN + 64];
-    snprintf(msg, sizeof(msg), "NAM: loaded cab IR '%s' (%d samples, %d partitions)",
-             inst->cab_name, ir_len, conv->parts);
+    if (conv)
+        snprintf(msg, sizeof(msg), "NAM: built cab IR %s (%d samples, %d partitions)",
+                 path, ir_len, conv->parts);
+    else
+        snprintf(msg, sizeof(msg), "NAM: failed to load cab IR %s", path);
     plugin_log(msg);
+    return conv;
 }
 
-/* Cabinet "None": no convolution at all. */
-static void unload_cab(nam_instance_t *inst) {
-    cab_conv_t *old = inst->cab;
-    inst->cab = nullptr;
-    inst->current_cab_index = -1;
-    inst->cab_name[0] = '\0';
-    cab_conv_free(old);
-    plugin_log("NAM: cab set to None");
+/* Free everything the audio thread has retired. Loader thread / destroy. */
+static void free_retired(nam_instance_t *inst) {
+    for (int i = 0; i < RETIRE_SLOTS; i++) {
+        delete inst->retired_model[i].exchange(nullptr, std::memory_order_acq_rel);
+        free_cab(inst->retired_cab[i].exchange(nullptr, std::memory_order_acq_rel));
+    }
 }
 
-/* Background model loader thread. Keeps loading until no request is
- * queued; a model superseded by a newer request mid-load is discarded
- * instead of published. */
+/* Background loader thread. Keeps loading until no request is queued; a
+ * model or cab superseded by a newer request mid-load is discarded instead
+ * of published. */
 static void *model_loader_thread(void *arg) {
     nam_instance_t *inst = (nam_instance_t *)arg;
     char path[MAX_PATH_LEN];
+    char cab_path[MAX_PATH_LEN];
     char msg[MAX_PATH_LEN + 64];
 
     for (;;) {
         pthread_mutex_lock(&inst->req_lock);
+        bool want_model = inst->req_pending;
+        bool want_cab = inst->req_cab_pending;
         memcpy(path, inst->req_path, MAX_PATH_LEN);
+        memcpy(cab_path, inst->req_cab_path, MAX_PATH_LEN);
         inst->req_pending = false;
+        inst->req_cab_pending = false;
         pthread_mutex_unlock(&inst->req_lock);
 
-        snprintf(msg, sizeof(msg), "NAM: loading model %s", path);
-        plugin_log(msg);
+        free_retired(inst);
 
-        NeuralAudio::NeuralModel *new_model =
-            NeuralAudio::NeuralModel::CreateFromFile(path);
-
-        if (new_model) {
-            snprintf(msg, sizeof(msg), "NAM: model loaded successfully (sample_rate=%.0f)",
-                     new_model->GetSampleRate());
+        NeuralAudio::NeuralModel *new_model = nullptr;
+        if (want_model) {
+            snprintf(msg, sizeof(msg), "NAM: loading model %s", path);
             plugin_log(msg);
-        } else {
-            snprintf(msg, sizeof(msg), "NAM: failed to load model %s", path);
+            new_model = NeuralAudio::NeuralModel::CreateFromFile(path);
+            if (new_model)
+                snprintf(msg, sizeof(msg), "NAM: model loaded successfully (sample_rate=%.0f)",
+                         new_model->GetSampleRate());
+            else
+                snprintf(msg, sizeof(msg), "NAM: failed to load model %s", path);
             plugin_log(msg);
         }
 
+        cab_conv_t *new_cab = nullptr;
+        if (want_cab)
+            new_cab = cab_path[0] ? build_cab(cab_path) : CAB_NONE;
+
+        /* Publish under the lock, free AFTER unlocking: load requests take
+         * req_lock on the SPI callback, and freeing a whole model inside it
+         * would block it. The audio thread takes with exchange(), so a
+         * non-null return is a publish it never saw, and ours to free. */
+        NeuralAudio::NeuralModel *drop_model = nullptr;
+        cab_conv_t *drop_cab = nullptr;
         pthread_mutex_lock(&inst->req_lock);
-        if (inst->req_pending) {
-            pthread_mutex_unlock(&inst->req_lock);
-            delete new_model;
-            plugin_log("NAM: model superseded by a newer request");
-            continue;
+        if (new_model) {
+            if (inst->req_pending)
+                drop_model = new_model;   /* superseded */
+            else
+                drop_model = inst->pending_model.exchange(new_model, std::memory_order_acq_rel);
         }
-        /* The audio thread may not have consumed an earlier publish yet;
-         * it takes with exchange(), so a non-null return is ours to free --
-         * AFTER unlocking: load_model_async takes req_lock on the SPI
-         * callback, and freeing a whole model inside it would block it. */
-        NeuralAudio::NeuralModel *stale = nullptr;
-        if (new_model)
-            stale = inst->pending_model.exchange(new_model, std::memory_order_acq_rel);
-        inst->loading.store(false, std::memory_order_release);
+        if (new_cab) {
+            if (inst->req_cab_pending)
+                drop_cab = new_cab;       /* superseded */
+            else
+                drop_cab = inst->pending_cab.exchange(new_cab, std::memory_order_acq_rel);
+        }
+        bool more = inst->req_pending || inst->req_cab_pending;
+        if (!more)
+            inst->loading.store(false, std::memory_order_release);
         pthread_mutex_unlock(&inst->req_lock);
-        delete stale;
-        return nullptr;
+
+        delete drop_model;
+        free_cab(drop_cab);
+        if (!more) return nullptr;
     }
 }
 
-static void load_model_async(nam_instance_t *inst, const char *path) {
-    pthread_mutex_lock(&inst->req_lock);
-
-    strncpy(inst->model_path, path, MAX_PATH_LEN - 1);
-    inst->model_path[MAX_PATH_LEN - 1] = '\0';
-    path_to_name(path, inst->model_name, MAX_NAME_LEN);
-    memcpy(inst->req_path, inst->model_path, MAX_PATH_LEN);
-    inst->req_pending = true;
-
+/* Start the loader if it isn't running. Called with req_lock held; unlocks. */
+static void start_loader_unlock(nam_instance_t *inst) {
     /* A running loader picks the queued request up when it finishes. */
     if (inst->loading.load(std::memory_order_acquire)) {
         pthread_mutex_unlock(&inst->req_lock);
@@ -441,6 +462,64 @@ static void load_model_async(nam_instance_t *inst, const char *path) {
         /* Without this, loading stayed true forever and destroy hung. */
         inst->loading.store(false, std::memory_order_release);
         plugin_log("NAM: failed to start model loader thread");
+    }
+}
+
+static void load_model_async(nam_instance_t *inst, const char *path) {
+    pthread_mutex_lock(&inst->req_lock);
+    strncpy(inst->model_path, path, MAX_PATH_LEN - 1);
+    inst->model_path[MAX_PATH_LEN - 1] = '\0';
+    path_to_name(path, inst->model_name, MAX_NAME_LEN);
+    memcpy(inst->req_path, inst->model_path, MAX_PATH_LEN);
+    inst->req_pending = true;
+    start_loader_unlock(inst);
+}
+
+/* Ask the loader for a cab (index >= 0) or for none (-1). The name and
+ * index change now; the sound changes when the loader has built it. */
+static void request_cab(nam_instance_t *inst, int index) {
+    if (index >= inst->cab_count) return;
+    pthread_mutex_lock(&inst->req_lock);
+    if (index >= 0) {
+        snprintf(inst->req_cab_path, MAX_PATH_LEN, "%s", inst->cab_paths[index]);
+        path_to_name(inst->cab_paths[index], inst->cab_name, MAX_NAME_LEN);
+    } else {
+        inst->req_cab_path[0] = '\0';
+        inst->cab_name[0] = '\0';
+    }
+    inst->current_cab_index = index;
+    inst->req_cab_pending = true;
+    start_loader_unlock(inst);
+}
+
+static void load_cab(nam_instance_t *inst, int index) { request_cab(inst, index); }
+static void unload_cab(nam_instance_t *inst) { request_cab(inst, -1); }
+
+/* Audio thread: take a published model or cab, parking the old one in a
+ * free retired slot. With no free slot the swap waits for a later block. */
+template <typename T>
+static int free_slot(std::atomic<T *> *slots) {
+    for (int i = 0; i < RETIRE_SLOTS; i++)
+        if (!slots[i].load(std::memory_order_acquire)) return i;
+    return -1;
+}
+
+static void take_published(nam_instance_t *inst) {
+    int slot = free_slot(inst->retired_model);
+    if (slot >= 0) {
+        NeuralAudio::NeuralModel *p = inst->pending_model.exchange(nullptr, std::memory_order_acq_rel);
+        if (p) {
+            if (inst->model) inst->retired_model[slot].store(inst->model, std::memory_order_release);
+            inst->model = p;
+        }
+    }
+    slot = free_slot(inst->retired_cab);
+    if (slot >= 0) {
+        cab_conv_t *p = inst->pending_cab.exchange(nullptr, std::memory_order_acq_rel);
+        if (p) {
+            if (inst->cab) inst->retired_cab[slot].store(inst->cab, std::memory_order_release);
+            inst->cab = (p == CAB_NONE) ? nullptr : p;
+        }
     }
 }
 
@@ -476,9 +555,15 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     strncpy(inst->module_dir, module_dir, MAX_PATH_LEN - 1);
     inst->model = nullptr;
     inst->pending_model.store(nullptr);
+    inst->pending_cab.store(nullptr);
+    for (int i = 0; i < RETIRE_SLOTS; i++) {
+        inst->retired_model[i].store(nullptr);
+        inst->retired_cab[i].store(nullptr);
+    }
     inst->loading.store(false);
     pthread_mutex_init(&inst->req_lock, nullptr);
     inst->req_pending = false;
+    inst->req_cab_pending = false;
     inst->current_model_index = -1;
 
     /* Cabinet IR defaults */
@@ -525,16 +610,14 @@ static void v2_destroy_instance(void *instance) {
         inst->loader_joinable = false;
     }
 
-    /* Clean up pending model if never consumed */
-    NeuralAudio::NeuralModel *pending = inst->pending_model.load(std::memory_order_acquire);
-    if (pending) delete pending;
-
-    if (inst->model) delete inst->model;
+    /* Models and cabs in every hand-over slot */
+    delete inst->pending_model.load(std::memory_order_acquire);
+    free_cab(inst->pending_cab.load(std::memory_order_acquire));
+    free_retired(inst);
+    delete inst->model;
+    free_cab(inst->cab);
 
     pthread_mutex_destroy(&inst->req_lock);
-
-    /* Clean up cab IR */
-    cab_conv_free(inst->cab);
 
     free(inst);
     plugin_log("NAM: instance destroyed");
@@ -545,14 +628,8 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
     nam_instance_t *inst = (nam_instance_t *)instance;
     if (!inst) return;
 
-    /* Check for newly loaded model (lock-free swap) */
-    NeuralAudio::NeuralModel *pending =
-        inst->pending_model.exchange(nullptr, std::memory_order_acq_rel);
-    if (pending) {
-        NeuralAudio::NeuralModel *old = inst->model;
-        inst->model = pending;
-        if (old) delete old;
-    }
+    /* Newly loaded model or cab (lock-free; the old ones are retired) */
+    take_published(inst);
 
     /* No model loaded - pass through */
     if (!inst->model) return;
