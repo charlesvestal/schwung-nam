@@ -134,16 +134,30 @@ static void settle(void *instance) {
 
 /* Play an impulse and return the block that carries the response,
  * whichever of the next few blocks that is (threaded = one block late).
- * Blocks are paced like the hardware's (2.9 ms), so the worker keeps up. */
+ * Blocks are paced like the hardware's (2.9 ms), so the worker mostly
+ * keeps up; on a busy machine it can still miss a block, which drops the
+ * impulse with it, so then play it again. */
+static unsigned misses(void *inst) {
+    return ((nam_instance_t *)inst)->misses.load(std::memory_order_relaxed);
+}
+
+static bool has_sound(const std::vector<float> &x) {
+    float peak = 0;
+    for (float v : x) peak = fmaxf(peak, fabsf(v));
+    return peak > 1e-4f;
+}
+
 static std::vector<float> response(void *inst, int at, float amp) {
-    usleep(2900);
-    std::vector<float> out = run_block(inst, at, amp);
-    for (int i = 0; i < 3; i++) {
-        float peak = 0;
-        for (float v : out) peak = fmaxf(peak, fabsf(v));
-        if (peak > 1e-4f) return out;
+    std::vector<float> out;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        unsigned before = misses(inst);
         usleep(2900);
-        out = run_block(inst, -1, 0.0f);
+        out = run_block(inst, at, amp);
+        for (int i = 0; i < 3 && !has_sound(out); i++) {
+            usleep(2900);
+            out = run_block(inst, -1, 0.0f);
+        }
+        if (has_sound(out) || misses(inst) == before) return out;
     }
     return out;
 }
@@ -349,8 +363,13 @@ static void test_threaded() {
     CHECK(ni->worker_started && ni->running_threaded, "threaded by default");
     api->set_param(inst, "cab_index", "-1");
     settle(inst);
-    usleep(2900);
-    std::vector<float> y = run_block(inst, 10, 0.25f);
+    std::vector<float> y;
+    for (int attempt = 0; attempt < 10; attempt++) {  /* again if the worker missed it */
+        unsigned before = misses(inst);
+        usleep(2900);
+        y = run_block(inst, 10, 0.25f);
+        if (misses(inst) == before) break;
+    }
     CHECK(fabsf(y[10]) < TOL, "threaded: nothing in the same block (%f)", y[10]);
     std::vector<float> y2 = run_block(inst, -1, 0.0f);
     for (int i = 0; i < 50 && fabsf(y2[10]) < TOL; i++) { usleep(200); y2 = run_block(inst, -1, 0.0f); }
@@ -366,12 +385,14 @@ static void test_threaded() {
 
 /* Response of both channels to an impulse of amp at sample at. */
 static void stereo_response(void *inst, int at, float amp, std::vector<float> *l, std::vector<float> *r) {
-    for (int tries = 0; tries < 4; tries++) {
-        usleep(2900);
-        *l = run_block_stereo(inst, tries == 0 ? at : -1, amp, r);
-        float peak = 0;
-        for (int i = 0; i < FRAMES_PER_BLOCK; i++) peak = fmaxf(peak, fmaxf(fabsf((*l)[i]), fabsf((*r)[i])));
-        if (peak > 1e-4f) return;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        unsigned before = misses(inst);
+        for (int tries = 0; tries < 4; tries++) {
+            usleep(2900);
+            *l = run_block_stereo(inst, tries == 0 ? at : -1, amp, r);
+            if (has_sound(*l) || has_sound(*r)) return;
+        }
+        if (misses(inst) == before) return;
     }
 }
 
