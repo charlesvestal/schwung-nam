@@ -85,6 +85,10 @@ extern "C" {
  * does not replay stale audio. */
 #define SILENCE_THRESHOLD 1.0e-4f   /* ~ -80 dBFS */
 #define SILENT_BLOCKS_TO_BYPASS 345
+/* Some models put out a small constant level on silence (an Engl e530
+ * model about -48 dBFS), so cutting to silence would tick: fade the output
+ * to zero over the last blocks before the bypass (8 = ~23 ms). */
+#define BYPASS_FADE_BLOCKS 8
 
 /* The model runs on a worker thread at this SCHED_FIFO priority, below
  * Move's audio threads (70), on a core other than Move's audio thread. */
@@ -1095,11 +1099,20 @@ static void v2_process_block(void *instance, int16_t *audio_inout, int frames) {
         inst->misses.fetch_add(1, std::memory_order_relaxed);
     }
 
+    /* Fading out before the smart bypass: blocks_left more blocks after
+     * this one, so the gain reaches zero on this block's last sample when
+     * blocks_left is 0. */
+    int blocks_left = SILENT_BLOCKS_TO_BYPASS - inst->silent_blocks;
+    bool fading = blocks_left < BYPASS_FADE_BLOCKS;
+    float fade_len = (float)(BYPASS_FADE_BLOCKS * n);
+    float faded = (float)((BYPASS_FADE_BLOCKS - 1 - blocks_left) * n);
+
     /* Convert back to stereo int16; silence where there is no result */
     float og = inst->output_gain;
     for (int i = 0; i < n; i++) {
-        float l = i < result_frames ? clampf(inst->out_l[i] * og, -1.0f, 1.0f) : 0.0f;
-        float r = i < result_frames ? clampf(inst->out_r[i] * og, -1.0f, 1.0f) : 0.0f;
+        float g = fading ? og * (1.0f - (faded + (float)(i + 1)) / fade_len) : og;
+        float l = i < result_frames ? clampf(inst->out_l[i] * g, -1.0f, 1.0f) : 0.0f;
+        float r = i < result_frames ? clampf(inst->out_r[i] * g, -1.0f, 1.0f) : 0.0f;
         audio_inout[i * 2]     = (int16_t)(l * 32767.0f);
         audio_inout[i * 2 + 1] = (int16_t)(r * 32767.0f);
     }

@@ -17,6 +17,7 @@ inline std::atomic<int> live{0};
 inline std::atomic<int> deleted_on_audio{0};
 inline pthread_t audio_thread;
 inline std::atomic<bool> audio_thread_set{false};
+inline std::atomic<float> dc{0.0f};   /* added to every model's output */
 inline bool on_audio() {
     return audio_thread_set.load() && pthread_equal(pthread_self(), audio_thread);
 }
@@ -48,7 +49,8 @@ public:
     static void SetDefaultMaxAudioBufferSize(int) {}
     float GetSampleRate() { return 48000.0f; }
     void Process(float *in, float *out, size_t n) {
-        for (size_t i = 0; i < n; i++) out[i] = in[i] * gain;
+        float d = stub::dc.load();
+        for (size_t i = 0; i < n; i++) out[i] = in[i] * gain + d;
     }
     float GetQualityScaleFactor() { return quality; }
     bool IsQualityChangeRealtimeSafe(float) { return true; }

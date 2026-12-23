@@ -338,6 +338,31 @@ static void test_smart_bypass() {
     destroy(inst);
 }
 
+/* A model that puts out a constant level on silence fades to zero before
+ * the bypass cuts in, instead of stepping to zero. */
+static void test_smart_bypass_fade() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "threaded", "0");   /* no missed blocks */
+    api->set_param(inst, "cab_index", "-1");
+    settle(inst);
+    const float level = 0.01f;   /* -40 dBFS */
+    stub::dc = level;
+    std::vector<float> out;
+    for (int i = 0; i < SILENT_BLOCKS_TO_BYPASS + 10; i++) {
+        std::vector<float> y = run_block(inst, -1, 0.0f);
+        out.insert(out.end(), y.begin(), y.end());
+    }
+    stub::dc = 0.0f;
+    CHECK(ni->silent_blocks == SILENT_BLOCKS_TO_BYPASS, "bypassing after silence");
+    CHECK(fabsf(out[0] - level) < TOL, "the level plays before the fade (%f)", out[0]);
+    CHECK(out.back() == 0.0f, "silent once bypassed (%f)", out.back());
+    float step = 0;
+    for (size_t i = 1; i < out.size(); i++) step = fmaxf(step, fabsf(out[i] - out[i - 1]));
+    CHECK(step < 2.5f / 32767.0f, "fades without a step (largest %f)", step);
+    destroy(inst);
+}
+
 /* Models one folder down list as "folder/name" and restore by that name. */
 static void test_subfolders() {
     void *inst = make_instance();
@@ -536,6 +561,7 @@ int main() {
     test_resample_and_cap();
     test_quality();
     test_smart_bypass();
+    test_smart_bypass_fade();
     test_subfolders();
     test_threaded();
     test_dual_cab();
