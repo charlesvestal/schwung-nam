@@ -227,8 +227,14 @@ typedef struct {
     char req_path[MAX_PATH_LEN];
     bool req_pending;
     char req_cab_path[NUM_CABS][MAX_PATH_LEN];
+    char req_cab_name[NUM_CABS][MAX_NAME_LEN];
     bool req_cab_pending[NUM_CABS];
     bool req_cab_align[NUM_CABS];
+    /* The cab that is actually playing, by name ("" = None), and whether
+     * the latest request failed to load. The loader sets both; the param
+     * thread puts cab_name back to cab_good_name (settle_failed_cabs). */
+    char cab_good_name[NUM_CABS][MAX_NAME_LEN];
+    std::atomic<bool> cab_failed[NUM_CABS];
 
     /* Scanned model files */
     int model_count;
@@ -551,6 +557,7 @@ static void *model_loader_thread(void *arg) {
     nam_instance_t *inst = (nam_instance_t *)arg;
     char path[MAX_PATH_LEN];
     char cab_path[NUM_CABS][MAX_PATH_LEN];
+    char cab_name[NUM_CABS][MAX_NAME_LEN];
     bool want_cab[NUM_CABS], cab_align[NUM_CABS];
     char msg[MAX_PATH_LEN + 64];
 
@@ -563,6 +570,7 @@ static void *model_loader_thread(void *arg) {
             want_cab[c] = inst->req_cab_pending[c];
             cab_align[c] = inst->req_cab_align[c];
             memcpy(cab_path[c], inst->req_cab_path[c], MAX_PATH_LEN);
+            memcpy(cab_name[c], inst->req_cab_name[c], MAX_NAME_LEN);
             inst->req_cab_pending[c] = false;
         }
         pthread_mutex_unlock(&inst->req_lock);
@@ -605,10 +613,15 @@ static void *model_loader_thread(void *arg) {
         bool more = inst->req_pending;
         for (int c = 0; c < NUM_CABS; c++) {
             if (new_cab[c]) {
-                if (inst->req_cab_pending[c])
+                if (inst->req_cab_pending[c]) {
                     drop_cab[c] = new_cab[c];   /* superseded */
-                else
+                } else {
                     drop_cab[c] = inst->pending_cab[c].exchange(new_cab[c], std::memory_order_acq_rel);
+                    memcpy(inst->cab_good_name[c], cab_name[c], MAX_NAME_LEN);
+                }
+            } else if (want_cab[c] && !inst->req_cab_pending[c]) {
+                /* Failed: the old cab keeps playing, so its name must too. */
+                inst->cab_failed[c].store(true, std::memory_order_release);
             }
             more = more || inst->req_cab_pending[c];
         }
@@ -673,7 +686,8 @@ static void load_model_async(nam_instance_t *inst, const char *path) {
 
 /* Ask the loader for cab c (0 = A, 1 = B) to be file index (>= 0) or
  * none (-1). The name and index change now; the sound changes when the
- * loader has built it. */
+ * loader has built it. If the load fails, settle_failed_cabs puts the
+ * name and index back to the cab still playing. */
 static void request_cab(nam_instance_t *inst, int c, int index) {
     if (index >= inst->cab_count) return;
     pthread_mutex_lock(&inst->req_lock);
@@ -684,10 +698,29 @@ static void request_cab(nam_instance_t *inst, int c, int index) {
         inst->req_cab_path[c][0] = '\0';
         inst->cab_name[c][0] = '\0';
     }
+    memcpy(inst->req_cab_name[c], inst->cab_name[c], MAX_NAME_LEN);
+    inst->cab_failed[c].store(false, std::memory_order_relaxed);
     inst->current_cab_index[c] = index;
     inst->req_cab_align[c] = inst->cab_align;
     inst->req_cab_pending[c] = true;
     start_loader_unlock(inst);
+}
+
+static int nam_find_name(char names[][MAX_NAME_LEN], int count, const char *target);
+
+/* Param thread: after a failed cab load, show the cab that still plays.
+ * By name, since the list can be rescanned between request and failure. */
+static void settle_failed_cabs(nam_instance_t *inst) {
+    for (int c = 0; c < NUM_CABS; c++) {
+        if (!inst->cab_failed[c].load(std::memory_order_acquire)) continue;
+        pthread_mutex_lock(&inst->req_lock);
+        if (inst->cab_failed[c].load(std::memory_order_relaxed)) {
+            memcpy(inst->cab_name[c], inst->cab_good_name[c], MAX_NAME_LEN);
+            inst->current_cab_index[c] = nam_find_name(inst->cab_names, inst->cab_count, inst->cab_name[c]);
+            inst->cab_failed[c].store(false, std::memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&inst->req_lock);
+    }
 }
 
 static void load_cab(nam_instance_t *inst, int index) { request_cab(inst, 0, index); }
@@ -800,6 +833,8 @@ static void* v2_create_instance(const char *module_dir, const char *config_json)
     for (int c = 0; c < NUM_CABS; c++) {
         inst->cab[c] = nullptr;
         inst->cab_name[c][0] = '\0';
+        inst->cab_good_name[c][0] = '\0';
+        inst->cab_failed[c].store(false);
         inst->current_cab_index[c] = -1;
         inst->cab_invert[c].store(false);
     }
@@ -1131,6 +1166,7 @@ static int nam_find_name(char names[][MAX_NAME_LEN], int count,
 static void v2_set_param(void *instance, const char *key, const char *val) {
     nam_instance_t *inst = (nam_instance_t *)instance;
     if (!inst || !key || !val) return;
+    settle_failed_cabs(inst);
 
     /* Bulk state restore from get_param("state"). Match by saved name
      * first (survives reordering after rescans), fall back to index.
@@ -1259,6 +1295,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
 static int v2_get_param(void *instance, const char *key, char *buf, int buf_len) {
     nam_instance_t *inst = (nam_instance_t *)instance;
     if (!inst || !key || !buf) return -1;
+    settle_failed_cabs(inst);
 
     /* Bulk serialization for slot autosave. Persists both name and index
      * for model/cab so restore can survive directory rescans (name match

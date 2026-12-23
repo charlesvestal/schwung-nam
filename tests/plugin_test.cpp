@@ -83,6 +83,7 @@ static void make_module_dir() {
     write_wav(g_dir + "/cabs/d5.wav", impulse(64, 5, 0.5f), 44100);   /* 5 samples late, half */
     write_wav(g_dir + "/cabs/e48k.wav", impulse(480, 96, 1.0f), 48000);  /* 2 ms late, at 48 kHz */
     write_wav(g_dir + "/cabs/f-long.wav", impulse(10000, 0, 1.0f), 44100); /* over MAX_IR_LEN */
+    write_file(g_dir + "/cabs/g-bad.wav", "not a wav");                    /* fails to load */
 }
 
 static audio_fx_api_v2_t *api;
@@ -451,6 +452,44 @@ static void test_dual_cab() {
     destroy(c);
 }
 
+/* A cab that fails to load leaves the old one playing, and its name and
+ * index showing: for A and for B, and in the saved state. */
+static void test_bad_cab_keeps_name() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "model_index", "0");
+    api->set_param(inst, "cab_index", "1");
+    settle(inst);
+    CHECK(param(inst, "cab_name") == "d5", "d5 first: %s", param(inst, "cab_name").c_str());
+
+    api->set_param(inst, "cab_index", "4");
+    settle(inst);
+    CHECK(param(inst, "cab_name") == "d5", "bad cab: name stays d5, got %s", param(inst, "cab_name").c_str());
+    CHECK(param(inst, "cab_index") == "1", "bad cab: index stays 1, got %s", param(inst, "cab_index").c_str());
+    std::vector<float> y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "bad cab: d5 still plays, peak %d = %f",
+          peak_at(y), y[peak_at(y)]);
+    CHECK(param(inst, "state").find("\"cab_name\":\"d5\"") != std::string::npos,
+          "bad cab: state saves d5: %s", param(inst, "state").c_str());
+
+    /* From None, a failure goes back to None */
+    api->set_param(inst, "cab_b_index", "4");
+    settle(inst);
+    CHECK(param(inst, "cab_b_name") == "None", "bad cab B: stays None, got %s", param(inst, "cab_b_name").c_str());
+    CHECK(param(inst, "cab_b_index") == "-1", "bad cab B: index -1, got %s", param(inst, "cab_b_index").c_str());
+    CHECK(ni->cab[1] == nullptr, "bad cab B: no convolver");
+
+    /* A good request after a failure shows and plays the new cab */
+    api->set_param(inst, "cab_index", "4");
+    api->set_param(inst, "cab_index", "0");
+    settle(inst);
+    CHECK(param(inst, "cab_name") == "d0", "after bad, d0: %s", param(inst, "cab_name").c_str());
+    y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 10 && fabsf(y[10] - 0.25f) < TOL, "after bad, d0 plays: peak %d = %f",
+          peak_at(y), y[peak_at(y)]);
+    destroy(inst);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -479,6 +518,7 @@ int main() {
     test_subfolders();
     test_threaded();
     test_dual_cab();
+    test_bad_cab_keeps_name();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",
