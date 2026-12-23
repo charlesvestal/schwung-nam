@@ -85,15 +85,18 @@ cmake -S deps/NeuralAudio -B build/neuralaudio \
     -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/build/aarch64-toolchain.cmake" \
     -DCMAKE_CXX_STANDARD=20 \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_FLAGS="-Ofast -march=armv8-a -mtune=cortex-a72 -DNDEBUG $NO_UNIQUE_FLAGS" \
+    -DCMAKE_CXX_FLAGS="-Ofast -mcpu=cortex-a72 -DNDEBUG $NO_UNIQUE_FLAGS" \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DBUILD_UTILS=OFF \
-    -DBUILD_NAMCORE=OFF \
+    -DBUILD_NAMCORE=ON \
+    -DNAM_ENABLE_A2_FAST=ON \
     -DBUILD_STATIC_RTNEURAL=OFF \
     -DWAVENET_FRAMES=128 \
     -DBUFFER_PADDING=8
 
-cmake --build build/neuralaudio -j"$(nproc)"
+# NeuralAudio is an OBJECT library (A2 support needs NAM Core); build just it
+# and the libraries it links, not the C API shared library.
+cmake --build build/neuralaudio --target NeuralAudio -j"$(nproc)"
 
 echo "NeuralAudio static library built."
 
@@ -101,33 +104,36 @@ echo "NeuralAudio static library built."
 echo ""
 echo "--- Phase 2: Compiling NAM plugin ---"
 
-# Find the static libraries we need to link
-NA_LIB="build/neuralaudio/NeuralAudio/libNeuralAudio.a"
+# The NeuralAudio objects, plus RTNeural's static library when it was built
+NA_OBJS=$(find build/neuralaudio/NeuralAudio/CMakeFiles/NeuralAudio.dir -name "*.o" | sort)
 RT_LIB=$(find build/neuralaudio -name "libRTNeural.a" | head -1)
 
-if [ ! -f "$NA_LIB" ]; then
-    echo "ERROR: NeuralAudio library not found: $NA_LIB"
-    find build/neuralaudio -name "*.a" 2>/dev/null
+if [ -z "$NA_OBJS" ]; then
+    echo "ERROR: NeuralAudio objects not found"
     exit 1
 fi
-if [ -z "$RT_LIB" ] || [ ! -f "$RT_LIB" ]; then
-    echo "ERROR: RTNeural library not found"
-    find build/neuralaudio -name "*.a" 2>/dev/null
-    exit 1
-fi
-echo "Found NeuralAudio: $NA_LIB"
-echo "Found RTNeural: $RT_LIB"
+echo "Found NeuralAudio objects: $(echo "$NA_OBJS" | wc -l)"
+echo "Found RTNeural: ${RT_LIB:-(none)}"
+
+# Pack the objects into an archive so --exclude-libs,ALL keeps their symbols
+# (Eigen, nlohmann json, NAM Core) out of .dynsym. Linked as bare objects they
+# are all exported and can clash with other modules in the same Move process.
+NA_LIB=build/libNeuralAudio.a
+rm -f "$NA_LIB"
+# shellcheck disable=SC2086  # NA_OBJS is a list of paths without spaces
+${CROSS_PREFIX}ar rcs "$NA_LIB" $NA_OBJS
 
 # pffft (C) for the cab convolver. -O2, not -Ofast: its twiddles and
 # NEON path don't need fast-math, and the IR spectra are built once.
-${CROSS_PREFIX}gcc -O2 -fPIC -march=armv8-a -mtune=cortex-a72 \
+${CROSS_PREFIX}gcc -O2 -fPIC -mcpu=cortex-a72 -fvisibility=hidden \
     -c src/dsp/pffft/pffft.c -o build/pffft.o
 
 ${CROSS_PREFIX}g++ -Ofast -shared -fPIC \
     -std=c++20 \
-    -march=armv8-a -mtune=cortex-a72 \
+    -mcpu=cortex-a72 \
     -fomit-frame-pointer -fno-stack-protector \
     $NO_UNIQUE_FLAGS \
+    -fvisibility=hidden -fvisibility-inlines-hidden \
     -Wl,--exclude-libs,ALL \
     -DNDEBUG \
     -DNAM_SAMPLE_FLOAT \
@@ -150,10 +156,25 @@ ${CROSS_PREFIX}g++ -Ofast -shared -fPIC \
     -Ideps/NeuralAudio/deps/RTNeural-NAM/wavenet \
     -Ideps/NeuralAudio/deps/NeuralAmpModelerCore \
     "$NA_LIB" \
-    "$RT_LIB" \
+    ${RT_LIB:+"$RT_LIB"} \
     -lm -lpthread
 
 echo "Plugin compiled: build/nam.so"
+
+# Only the entry point may be exported: the statically linked libraries'
+# symbols stay private (they would clash with other modules in Move's
+# process), and a UNIQUE symbol would keep the .so from ever unloading.
+EXPORTS=$(${CROSS_PREFIX}readelf -W --dyn-syms build/nam.so |
+          awk '$7 != "UND" && ($4 == "FUNC" || $4 == "OBJECT") {print $8}')
+if [ "$EXPORTS" != "move_audio_fx_init_v2" ]; then
+    echo "ERROR: nam.so exports more than move_audio_fx_init_v2:" >&2
+    echo "$EXPORTS" | head -20 >&2
+    exit 1
+fi
+if ${CROSS_PREFIX}readelf -W --dyn-syms build/nam.so | awk '$5 == "UNIQUE"' | grep -q .; then
+    echo "ERROR: nam.so has UNIQUE symbols and could never be unloaded" >&2
+    exit 1
+fi
 
 # --- Package ---
 echo ""

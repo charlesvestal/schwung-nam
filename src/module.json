@@ -19,9 +19,49 @@
             "input_level",
             "output_level",
             {
+              "key": "cab_blend",
+              "short_name": "Blend",
+              "label": "Blend"
+            },
+            {
+              "key": "cab_width",
+              "short_name": "Width",
+              "label": "Width"
+            },
+            {
               "key": "cab_bypass",
               "short_name": "Bypass",
               "label": "Cab Bypass"
+            },
+            {
+              "key": "cab_a_phase",
+              "short_name": "PhaseA",
+              "label": "Phase A"
+            },
+            {
+              "key": "cab_b_phase",
+              "short_name": "PhaseB",
+              "label": "Phase B"
+            },
+            {
+              "key": "cab_align",
+              "short_name": "Align",
+              "label": "Align"
+            },
+            {
+              "key": "quality",
+              "short_name": "Quality",
+              "label": "A2 Quality"
+            },
+            {
+              "key": "smart_bypass",
+              "short_name": "SmartByp",
+              "label": "Smart Bypass"
+            },
+            {
+              "key": "threaded",
+              "short_name": "Thread",
+              "label": "Threaded"
             },
             {
               "level": "models",
@@ -29,12 +69,18 @@
             },
             {
               "level": "cabs",
-              "label": "Choose Cabinet"
+              "label": "Choose Cabinet A"
+            },
+            {
+              "level": "cabs_b",
+              "label": "Choose Cabinet B"
             }
           ],
           "knobs": [
             "input_level",
-            "output_level"
+            "output_level",
+            "cab_blend",
+            "cab_width"
           ]
         },
         "models": {
@@ -46,9 +92,17 @@
           "params": []
         },
         "cabs": {
-          "label": "Cabinet",
+          "label": "Cabinet A",
           "items_param": "cab_list",
           "select_param": "cab_index",
+          "children": null,
+          "knobs": [],
+          "params": []
+        },
+        "cabs_b": {
+          "label": "Cabinet B",
+          "items_param": "cab_b_list",
+          "select_param": "cab_b_index",
           "children": null,
           "knobs": [],
           "params": []
@@ -77,6 +131,78 @@
       {
         "key": "cab_bypass",
         "name": "Cab Bypass",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 0,
+        "step": 1
+      },
+      {
+        "key": "quality",
+        "name": "A2 Quality",
+        "type": "float",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 1.0,
+        "step": 0.05
+      },
+      {
+        "key": "smart_bypass",
+        "name": "Smart Bypass",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 1,
+        "step": 1
+      },
+      {
+        "key": "threaded",
+        "name": "Threaded",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 1,
+        "step": 1
+      },
+      {
+        "key": "cab_blend",
+        "name": "Blend",
+        "type": "float",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 0.5,
+        "step": 0.01
+      },
+      {
+        "key": "cab_width",
+        "name": "Width",
+        "type": "float",
+        "min": 0.0,
+        "max": 1.0,
+        "default": 1.0,
+        "step": 0.01
+      },
+      {
+        "key": "cab_a_phase",
+        "name": "Phase A",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 0,
+        "step": 1
+      },
+      {
+        "key": "cab_b_phase",
+        "name": "Phase B",
+        "type": "int",
+        "min": 0,
+        "max": 1,
+        "default": 0,
+        "step": 1
+      },
+      {
+        "key": "cab_align",
+        "name": "Align",
         "type": "int",
         "min": 0,
         "max": 1,

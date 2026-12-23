@@ -77,8 +77,13 @@ static void make_module_dir() {
     write_file(g_dir + "/models/a.nam", "gain=1.0");
     write_file(g_dir + "/models/b.nam", "gain=0.5");
     write_file(g_dir + "/models/c-bad.nam", "not a model");
+    mkdir((g_dir + "/models/z-sub").c_str(), 0755);
+    write_file(g_dir + "/models/z-sub/q.nam", "gain=0.25");
     write_wav(g_dir + "/cabs/d0.wav", impulse(64, 0, 1.0f), 44100);   /* identity */
     write_wav(g_dir + "/cabs/d5.wav", impulse(64, 5, 0.5f), 44100);   /* 5 samples late, half */
+    write_wav(g_dir + "/cabs/e48k.wav", impulse(480, 96, 1.0f), 48000);  /* 2 ms late, at 48 kHz */
+    write_wav(g_dir + "/cabs/f-long.wav", impulse(10000, 0, 1.0f), 44100); /* over MAX_IR_LEN */
+    write_file(g_dir + "/cabs/g-bad.wav", "not a wav");                    /* fails to load */
 }
 
 static audio_fx_api_v2_t *api;
@@ -108,7 +113,8 @@ static std::vector<float> run_block_stereo(void *inst, int at, float amp, std::v
 }
 
 static bool idle(nam_instance_t *inst) {
-    return !inst->loading.load() && !inst->pending_model.load() && !inst->pending_cab.load();
+    return !inst->loading.load() && !inst->pending_model.load() &&
+           !inst->pending_cab[0].load() && !inst->pending_cab[1].load();
 }
 
 /* Let the loader finish, playing silent blocks meanwhile (time passes). */
@@ -119,18 +125,24 @@ static void settle(void *instance) {
         usleep(1000);
     }
     /* Flush the pipeline (the threaded path is one block behind). */
-    for (int i = 0; i < 4; i++) run_block(instance, -1, 0.0f);
+    for (int i = 0; i < 4; i++) {
+        usleep(2900);
+        run_block(instance, -1, 0.0f);
+    }
     CHECK(idle(inst), "loader didn't settle");
 }
 
 /* Play an impulse and return the block that carries the response,
- * whichever of the next few blocks that is (threaded = one block late). */
+ * whichever of the next few blocks that is (threaded = one block late).
+ * Blocks are paced like the hardware's (2.9 ms), so the worker keeps up. */
 static std::vector<float> response(void *inst, int at, float amp) {
+    usleep(2900);
     std::vector<float> out = run_block(inst, at, amp);
     for (int i = 0; i < 3; i++) {
         float peak = 0;
         for (float v : out) peak = fmaxf(peak, fabsf(v));
         if (peak > 1e-4f) return out;
+        usleep(2900);
         out = run_block(inst, -1, 0.0f);
     }
     return out;
@@ -185,7 +197,7 @@ static void test_defaults_and_cab_switch() {
 
     api->set_param(inst, "cab_index", "-1");
     settle(inst);
-    CHECK(ni->cab == nullptr, "None leaves no convolver");
+    CHECK(ni->cab[0] == nullptr, "None leaves no convolver");
     CHECK(param(inst, "cab_name") == "None", "None by name, got %s", param(inst, "cab_name").c_str());
     y = response(inst, 10, 0.25f);
     CHECK(peak_at(y) == 10 && fabsf(y[10] - 0.25f) < TOL, "no cab: peak %d = %f", peak_at(y), y[peak_at(y)]);
@@ -258,6 +270,226 @@ static void test_state_round_trip() {
     destroy(c);
 }
 
+/* A 48 kHz IR is resampled: its 2 ms delay stays 2 ms (88 samples at
+ * 44.1 kHz, not 96), and an IR over MAX_IR_LEN is cut to it. */
+static void test_resample_and_cap() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "cab_index", "2");
+    settle(inst);
+    std::vector<float> y = response(inst, 0, 0.5f);
+    double sum = 0;
+    for (float v : y) sum += v;
+    CHECK(peak_at(y) == 88, "48 kHz IR: peak at %d", peak_at(y));
+    CHECK(fabs(sum - 0.5) < 0.005, "48 kHz IR keeps its gain: sum %f, want 0.5", sum);
+
+    api->set_param(inst, "cab_index", "3");
+    settle(inst);
+    CHECK(ni->cab[0] && ni->cab[0]->parts == MAX_IR_LEN / CAB_BLOCK, "long IR capped: %d partitions",
+          ni->cab[0] ? ni->cab[0]->parts : -1);
+    destroy(inst);
+}
+
+/* A2 quality reaches the running model, and a model loaded later. */
+static void test_quality() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "quality", "0.5");
+    settle(inst);
+    CHECK(ni->model && fabsf(ni->model->quality - 0.5f) < 1e-6f, "running model at 0.5");
+    api->set_param(inst, "model_index", "1");
+    settle(inst);
+    CHECK(ni->model && fabsf(ni->model->quality - 0.5f) < 1e-6f, "new model loads at 0.5");
+    CHECK(param(inst, "quality") == "0.50", "quality reads back: %s", param(inst, "quality").c_str());
+    destroy(inst);
+}
+
+/* After ~1 s of silence the model and cab are skipped; the first sound
+ * wakes them, and a load that lands meanwhile is still taken. */
+static void test_smart_bypass() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    for (int i = 0; i < SILENT_BLOCKS_TO_BYPASS + 10; i++) run_block(inst, -1, 0.0f);
+    CHECK(ni->silent_blocks == SILENT_BLOCKS_TO_BYPASS, "bypassing after silence");
+    api->set_param(inst, "cab_index", "1");
+    settle(inst);   /* silent blocks: still bypassed, but the cab is taken */
+    std::vector<float> y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "wakes with the new cab: peak %d = %f",
+          peak_at(y), y[peak_at(y)]);
+    CHECK(ni->silent_blocks < 5, "sound resets the count (%d)", ni->silent_blocks);
+
+    api->set_param(inst, "smart_bypass", "0");
+    for (int i = 0; i < SILENT_BLOCKS_TO_BYPASS + 10; i++) run_block(inst, -1, 0.0f);
+    CHECK(ni->silent_blocks == 0, "off: never bypasses");
+    destroy(inst);
+}
+
+/* Models one folder down list as "folder/name" and restore by that name. */
+static void test_subfolders() {
+    void *inst = make_instance();
+    std::string list = param(inst, "model_list");
+    CHECK(list.find("\"z-sub/q\"") != std::string::npos, "subfolder model listed: %s", list.c_str());
+    api->set_param(inst, "model_index", "3");
+    settle(inst);
+    CHECK(param(inst, "model_name") == "z-sub/q", "named by folder: %s", param(inst, "model_name").c_str());
+    std::string state = param(inst, "state");
+    void *b = make_instance();
+    api->set_param(b, "state", state.c_str());
+    settle(b);
+    CHECK(param(b, "model_name") == "z-sub/q", "restored by name: %s", param(b, "model_name").c_str());
+    destroy(inst);
+    destroy(b);
+}
+
+/* Threaded (the default) plays the model one block late; inline plays it
+ * in the same block. Switching mid-stream keeps the sound. */
+static void test_threaded() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    CHECK(ni->worker_started && ni->running_threaded, "threaded by default");
+    api->set_param(inst, "cab_index", "-1");
+    settle(inst);
+    usleep(2900);
+    std::vector<float> y = run_block(inst, 10, 0.25f);
+    CHECK(fabsf(y[10]) < TOL, "threaded: nothing in the same block (%f)", y[10]);
+    std::vector<float> y2 = run_block(inst, -1, 0.0f);
+    for (int i = 0; i < 50 && fabsf(y2[10]) < TOL; i++) { usleep(200); y2 = run_block(inst, -1, 0.0f); }
+    CHECK(fabsf(y2[10] - 0.25f) < TOL, "threaded: one block later (%f)", y2[10]);
+
+    api->set_param(inst, "threaded", "0");
+    settle(inst);
+    CHECK(!ni->running_threaded, "switched to inline");
+    y = run_block(inst, 10, 0.25f);
+    CHECK(fabsf(y[10] - 0.25f) < TOL, "inline: same block (%f)", y[10]);
+    destroy(inst);
+}
+
+/* Response of both channels to an impulse of amp at sample at. */
+static void stereo_response(void *inst, int at, float amp, std::vector<float> *l, std::vector<float> *r) {
+    for (int tries = 0; tries < 4; tries++) {
+        usleep(2900);
+        *l = run_block_stereo(inst, tries == 0 ? at : -1, amp, r);
+        float peak = 0;
+        for (int i = 0; i < FRAMES_PER_BLOCK; i++) peak = fmaxf(peak, fmaxf(fabsf((*l)[i]), fabsf((*r)[i])));
+        if (peak > 1e-4f) return;
+    }
+}
+
+/* Cab A = identity, Cab B = 5 samples late at half level. Impulse 0.25 at
+ * sample 10: A answers 0.25 at 10, B answers 0.125 at 15. */
+static void test_dual_cab() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "smart_bypass", "0");
+    std::vector<float> l, r;
+
+    /* B None: mono, both channels the same, as before Cab B existed */
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.25f) < TOL && fabsf(r[10] - 0.25f) < TOL, "B None: mono (%f, %f)", l[10], r[10]);
+    CHECK(param(inst, "cab_b_name") == "None", "B starts as None: %s", param(inst, "cab_b_name").c_str());
+
+    api->set_param(inst, "cab_b_index", "1");
+    settle(inst);
+    CHECK(ni->cab[1] != nullptr, "B loaded");
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.25f) < TOL && fabsf(l[15]) < TOL, "width 1: A left (%f, %f)", l[10], l[15]);
+    CHECK(fabsf(r[15] - 0.125f) < TOL && fabsf(r[10]) < TOL, "width 1: B right (%f, %f)", r[15], r[10]);
+
+    api->set_param(inst, "cab_width", "0");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.125f) < TOL && fabsf(l[15] - 0.0625f) < TOL, "width 0: average left (%f, %f)", l[10], l[15]);
+    CHECK(fabsf(r[10] - l[10]) < TOL && fabsf(r[15] - l[15]) < TOL, "width 0: same right");
+
+    api->set_param(inst, "cab_width", "1");
+    api->set_param(inst, "cab_blend", "0");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10] - 0.25f) < TOL && fabsf(r[15]) < TOL, "blend 0: only A (%f, %f)", l[10], r[15]);
+    api->set_param(inst, "cab_blend", "1");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(l[10]) < TOL && fabsf(r[15] - 0.125f) < TOL, "blend 1: only B (%f, %f)", l[10], r[15]);
+
+    api->set_param(inst, "cab_blend", "0.5");
+    api->set_param(inst, "cab_b_phase", "1");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(r[15] + 0.125f) < TOL && fabsf(l[10] - 0.25f) < TOL, "phase B inverts B only (%f, %f)", r[15], l[10]);
+    api->set_param(inst, "cab_b_phase", "0");
+
+    /* Align: the 48 kHz cab starts 2 ms late; aligned it starts at once */
+    api->set_param(inst, "cab_b_index", "2");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    CHECK(fabsf(r[10 + 88]) > 0.05f, "unaligned B: 88 samples late (%f)", r[98]);
+    api->set_param(inst, "cab_align", "1");
+    settle(inst);
+    stereo_response(inst, 10, 0.25f, &l, &r);
+    int pk = peak_at(r);
+    CHECK(pk >= 10 && pk <= 10 + 2 * ALIGN_PREROLL + 2, "aligned B starts with A: peak at %d", pk);
+
+    /* State: B, blend, width, phases and align come back */
+    api->set_param(inst, "cab_blend", "0.3");
+    api->set_param(inst, "cab_width", "0.7");
+    api->set_param(inst, "cab_a_phase", "1");
+    std::string state = param(inst, "state");
+    void *b = make_instance();
+    api->set_param(b, "state", state.c_str());
+    settle(b);
+    CHECK(param(b, "cab_b_index") == "2", "B restored: %s", param(b, "cab_b_index").c_str());
+    CHECK(param(b, "cab_blend") == "0.30" && param(b, "cab_width") == "0.70", "blend/width restored");
+    CHECK(param(b, "cab_a_phase") == "1" && param(b, "cab_align") == "1", "phase/align restored");
+
+    /* A state from before Cab B leaves B alone (None) */
+    void *c = make_instance();
+    api->set_param(c, "state", "{\"input_level\":0.6667,\"cab_index\":1,\"cab_name\":\"d5\"}");
+    settle(c);
+    CHECK(param(c, "cab_b_index") == "-1", "old state: B stays None (%s)", param(c, "cab_b_index").c_str());
+
+    destroy(inst);
+    destroy(b);
+    destroy(c);
+}
+
+/* A cab that fails to load leaves the old one playing, and its name and
+ * index showing: for A and for B, and in the saved state. */
+static void test_bad_cab_keeps_name() {
+    void *inst = make_instance();
+    nam_instance_t *ni = (nam_instance_t *)inst;
+    api->set_param(inst, "model_index", "0");
+    api->set_param(inst, "cab_index", "1");
+    settle(inst);
+    CHECK(param(inst, "cab_name") == "d5", "d5 first: %s", param(inst, "cab_name").c_str());
+
+    api->set_param(inst, "cab_index", "4");
+    settle(inst);
+    CHECK(param(inst, "cab_name") == "d5", "bad cab: name stays d5, got %s", param(inst, "cab_name").c_str());
+    CHECK(param(inst, "cab_index") == "1", "bad cab: index stays 1, got %s", param(inst, "cab_index").c_str());
+    std::vector<float> y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 15 && fabsf(y[15] - 0.125f) < TOL, "bad cab: d5 still plays, peak %d = %f",
+          peak_at(y), y[peak_at(y)]);
+    CHECK(param(inst, "state").find("\"cab_name\":\"d5\"") != std::string::npos,
+          "bad cab: state saves d5: %s", param(inst, "state").c_str());
+
+    /* From None, a failure goes back to None */
+    api->set_param(inst, "cab_b_index", "4");
+    settle(inst);
+    CHECK(param(inst, "cab_b_name") == "None", "bad cab B: stays None, got %s", param(inst, "cab_b_name").c_str());
+    CHECK(param(inst, "cab_b_index") == "-1", "bad cab B: index -1, got %s", param(inst, "cab_b_index").c_str());
+    CHECK(ni->cab[1] == nullptr, "bad cab B: no convolver");
+
+    /* A good request after a failure shows and plays the new cab */
+    api->set_param(inst, "cab_index", "4");
+    api->set_param(inst, "cab_index", "0");
+    settle(inst);
+    CHECK(param(inst, "cab_name") == "d0", "after bad, d0: %s", param(inst, "cab_name").c_str());
+    y = response(inst, 10, 0.25f);
+    CHECK(peak_at(y) == 10 && fabsf(y[10] - 0.25f) < TOL, "after bad, d0 plays: peak %d = %f",
+          peak_at(y), y[peak_at(y)]);
+    destroy(inst);
+}
+
 /* Destroy right after a request, with the loader still busy. */
 static void test_destroy_mid_load() {
     void *inst = api->create_instance(g_dir.c_str(), nullptr);
@@ -280,6 +512,13 @@ int main() {
     test_request_storm();
     test_state_round_trip();
     test_destroy_mid_load();
+    test_resample_and_cap();
+    test_quality();
+    test_smart_bypass();
+    test_subfolders();
+    test_threaded();
+    test_dual_cab();
+    test_bad_cab_keeps_name();
 
     CHECK(stub::live.load() == 0, "models leaked: %d", stub::live.load());
     CHECK(stub::deleted_on_audio.load() == 0, "models freed on the audio thread: %d",
